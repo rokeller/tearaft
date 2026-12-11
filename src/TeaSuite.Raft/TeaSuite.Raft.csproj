@@ -1,0 +1,15 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <RootNamespace>TeaSuite.Raft</RootNamespace>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <Title>TeaSuite Raft library</Title>
+    <PackageDescription>Implements the Raft consensus algorithm for use in .Net applications.</PackageDescription>
+    <PackageTags>raft;consensus;distributed log;distributed state machine</PackageTags>
+  </PropertyGroup>
+
+</Project>

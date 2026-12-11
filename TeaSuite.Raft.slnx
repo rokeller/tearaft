@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src/TeaSuite.Raft/TeaSuite.Raft.csproj" />
+  <Project Path="test/TeaSuite.Raft.UnitTests/TeaSuite.Raft.UnitTests.csproj" />
+</Solution>
