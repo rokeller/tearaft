@@ -33,3 +33,9 @@ and election timeouts default to 50 ms and randomized 150-300 ms respectively;
 configure them with `RaftNodeOptions`. This package does not provide a concrete
 network transport, dynamic membership, or state-machine application;
 applications own those integration concerns.
+
+`InMemoryRaftRpcTransport` is provided for test applications that run multiple
+Raft nodes inside the same process. It dispatches RPCs directly to registered
+node instances; it is not suitable for production use or nodes in separate
+processes. Implement `IRaftRpcTransport` with a network transport for those
+deployments.
