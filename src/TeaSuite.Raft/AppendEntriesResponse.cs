@@ -15,7 +15,7 @@ namespace TeaSuite.Raft;
 /// <param name="ConflictIndex">
 /// A suggested next index after a failed match.
 /// </param>
-public sealed record AppendEntriesResponse(
+public readonly record struct AppendEntriesResponse(
     long Term,
     bool Success,
     long MatchIndex,

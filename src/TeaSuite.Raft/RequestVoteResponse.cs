@@ -9,4 +9,4 @@ namespace TeaSuite.Raft;
 /// <param name="VoteGranted">
 /// Whether the responder granted its vote.
 /// </param>
-public sealed record RequestVoteResponse(long Term, bool VoteGranted);
+public readonly record struct RequestVoteResponse(long Term, bool VoteGranted);

@@ -15,7 +15,7 @@ namespace TeaSuite.Raft;
 /// <param name="LastLogTerm">
 /// The term of the candidate's last log entry.
 /// </param>
-public sealed record RequestVoteRequest(
+public readonly record struct RequestVoteRequest(
     string CandidateId,
     long Term,
     long LastLogIndex,

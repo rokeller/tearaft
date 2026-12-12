@@ -299,7 +299,6 @@ public sealed class RaftNode
         RequestVoteRequest request,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(request);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -373,7 +372,6 @@ public sealed class RaftNode
         RequestVoteResponse response,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(response);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         bool becameLeader = false;
         try
@@ -479,7 +477,6 @@ public sealed class RaftNode
         AppendEntriesRequest request,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(request);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -511,7 +508,7 @@ public sealed class RaftNode
                     cancellationToken).ConfigureAwait(false);
             if (prefixResponse is not null)
             {
-                return prefixResponse;
+                return prefixResponse.Value;
             }
 
             AppendEntriesResponse? conflictResponse =
@@ -520,7 +517,7 @@ public sealed class RaftNode
                     cancellationToken).ConfigureAwait(false);
             if (conflictResponse is not null)
             {
-                return conflictResponse;
+                return conflictResponse.Value;
             }
 
             long matchIndex = await AppendEntriesBatchAsync(
@@ -565,7 +562,6 @@ public sealed class RaftNode
         AppendEntriesResponse response,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(response);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -771,10 +767,10 @@ public sealed class RaftNode
 
                 AppendEntriesResponse response = await _rpcTransport
                     .SendAppendEntriesAsync(
-                        peerId, request, cancellationToken)
+                        peerId, request.Value, cancellationToken)
                     .ConfigureAwait(false);
                 bool retry = await HandleAppendEntriesResponseAsync(
-                    peerId, request, response, cancellationToken)
+                    peerId, request.Value, response, cancellationToken)
                     .ConfigureAwait(false);
                 if (!retry)
                 {

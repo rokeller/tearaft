@@ -21,7 +21,7 @@ namespace TeaSuite.Raft;
 /// <param name="LeaderCommit">
 /// The leader's commit index.
 /// </param>
-public sealed record AppendEntriesRequest(
+public readonly record struct AppendEntriesRequest(
     string LeaderId,
     long Term,
     long PreviousLogIndex,
