@@ -66,7 +66,7 @@ public sealed class RaftNodeTests
     public async Task AppendEntries_ResponseHandlesFailureAndHigherTerm()
     {
         InMemoryRaftLogStore log = new();
-        InMemoryRaftRpcTransport transport = new();
+        TestRaftRpcTransport transport = new();
         RaftNode node = new(
             "node-a",
             ["node-a", "node-b",],
@@ -326,7 +326,7 @@ public sealed class RaftNodeTests
             CancellationTokenSource.CreateLinkedTokenSource(
                 cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(2));
-        InMemoryRaftRpcTransport transport = new();
+        TestRaftRpcTransport transport = new();
         RaftNodeOptions options = new()
         {
             HeartbeatInterval = TimeSpan.FromMilliseconds(10),

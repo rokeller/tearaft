@@ -53,7 +53,7 @@ public sealed class InMemoryRaftLogStore : IRaftLogStore
         {
             IReadOnlyList<IRaftLogEntry> entries = index > _entries.Count
                 ? Array.Empty<RaftLogEntry>()
-                : _entries.Skip((int)index - 1).ToArray();
+                : _entries.Skip((int)index - 1).ToList();
             return ValueTask.FromResult(entries);
         }
     }
@@ -75,7 +75,7 @@ public sealed class InMemoryRaftLogStore : IRaftLogStore
             }
 
             _entries.Add(new RaftLogEntry(
-                entry.Index, entry.Term, entry.Command));
+                entry.Index, entry.Term, entry.Command.ToArray()));
         }
 
         return ValueTask.CompletedTask;

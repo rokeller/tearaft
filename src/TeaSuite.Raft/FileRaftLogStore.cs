@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 
 namespace TeaSuite.Raft;
@@ -100,7 +101,7 @@ public sealed class FileRaftLogStore : IRaftLogStore, IDisposable
             ThrowIfDisposed();
             IReadOnlyList<IRaftLogEntry> entries = index > _entries.Count
                 ? Array.Empty<RaftLogEntry>()
-                : _entries.Skip((int)index - 1).ToArray();
+                : _entries.Skip((int)index - 1).ToList();
             return ValueTask.FromResult(entries);
         }
     }
@@ -123,8 +124,7 @@ public sealed class FileRaftLogStore : IRaftLogStore, IDisposable
             }
 
             ReadOnlySpan<byte> command = entry.Command.Span;
-            int recordSize =
-                checked(EntryMetadataSize + command.Length);
+            int recordSize = checked(EntryMetadataSize + command.Length);
             if (recordSize > MaximumRecordSize)
             {
                 throw new ArgumentOutOfRangeException(
@@ -132,24 +132,24 @@ public sealed class FileRaftLogStore : IRaftLogStore, IDisposable
                     "The log entry exceeds the maximum record size.");
             }
 
-            byte[] record = new byte[HeaderSize + recordSize];
+            using IMemoryOwner<byte> buf = MemoryPool<byte>.Shared
+                .Rent(HeaderSize + recordSize);
+            Span<byte> record = buf.Memory.Span[..(HeaderSize + recordSize)];
             BinaryPrimitives.WriteInt32LittleEndian(record, recordSize);
             BinaryPrimitives.WriteInt64LittleEndian(
-                record.AsSpan(HeaderSize), entry.Index);
+                record[HeaderSize..], entry.Index);
             BinaryPrimitives.WriteInt64LittleEndian(
-                record.AsSpan(HeaderSize + sizeof(long)), entry.Term);
+                record[(HeaderSize + sizeof(long))..], entry.Term);
             BinaryPrimitives.WriteInt32LittleEndian(
-                record.AsSpan(HeaderSize + sizeof(long) * 2),
-                command.Length);
-            command.CopyTo(record.AsSpan(HeaderSize + EntryMetadataSize));
+                record[(HeaderSize + sizeof(long) * 2)..], command.Length);
+            command.CopyTo(record[(HeaderSize + EntryMetadataSize)..]);
 
             long offset = _stream.Length;
             _stream.Position = offset;
             _stream.Write(record);
             _stream.Flush(flushToDisk: true);
             _offsets.Add(offset);
-            _entries.Add(new RaftLogEntry(
-                entry.Index, entry.Term, entry.Command));
+            _entries.Add(new RaftLogEntry(entry.Index, entry.Term, entry.Command));
         }
 
         return ValueTask.CompletedTask;
@@ -217,11 +217,12 @@ public sealed class FileRaftLogStore : IRaftLogStore, IDisposable
                 break;
             }
 
-            byte[] header = new byte[HeaderSize];
+            using IMemoryOwner<byte> bufHeader = MemoryPool<byte>.Shared
+                .Rent(HeaderSize);
+            Span<byte> header = bufHeader.Memory.Span[..HeaderSize];
             _stream.ReadExactly(header);
             int recordSize = BinaryPrimitives.ReadInt32LittleEndian(header);
-            if (recordSize < EntryMetadataSize
-                || recordSize > MaximumRecordSize)
+            if (recordSize < EntryMetadataSize || recordSize > MaximumRecordSize)
             {
                 throw new InvalidDataException(
                     $"Invalid log record size {recordSize} " +
@@ -236,16 +237,18 @@ public sealed class FileRaftLogStore : IRaftLogStore, IDisposable
                 break;
             }
 
-            byte[] record = new byte[recordSize];
+            using IMemoryOwner<byte> bufRecord = MemoryPool<byte>.Shared
+                .Rent(recordSize);
+            Span<byte> record = bufRecord.Memory.Span[..recordSize];
             _stream.ReadExactly(record);
             long index = BinaryPrimitives.ReadInt64LittleEndian(record);
             long term = BinaryPrimitives.ReadInt64LittleEndian(
-                record.AsSpan(sizeof(long)));
+                record[sizeof(long)..]);
             int commandLength = BinaryPrimitives.ReadInt32LittleEndian(
-                record.AsSpan(sizeof(long) * 2));
-            if (commandLength != recordSize - EntryMetadataSize
-                || index != _entries.Count + 1L
-                || term < 0)
+                record[(sizeof(long) * 2)..]);
+            if (commandLength != recordSize - EntryMetadataSize // size mismatch
+                || index != _entries.Count + 1L // index mismatch
+                || term < 0) // term mismatch
             {
                 throw new InvalidDataException(
                     $"Invalid log record at offset {recordOffset}.");
@@ -253,7 +256,7 @@ public sealed class FileRaftLogStore : IRaftLogStore, IDisposable
 
             _offsets.Add(recordOffset);
             _entries.Add(new RaftLogEntry(
-                index, term, record.AsMemory(EntryMetadataSize)));
+                index, term, bufRecord.Memory[EntryMetadataSize..recordSize]));
         }
 
         _stream.Position = _stream.Length;
