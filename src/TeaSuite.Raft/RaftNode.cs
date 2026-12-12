@@ -483,13 +483,7 @@ public sealed class RaftNode
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (!_members.Contains(request.LeaderId)
-                || request.Term < 0
-                || request.PreviousLogIndex < 0
-                || request.PreviousLogTerm < 0
-                || request.PreviousLogTerm > request.Term
-                || request.LeaderCommit < 0
-                || request.Entries is null)
+            if (!IsValidAppendEntriesRequest(request))
             {
                 return new AppendEntriesResponse(_currentTerm, false, 0, 1);
             }
@@ -511,100 +505,27 @@ public sealed class RaftNode
             _leaderId = request.LeaderId;
             ResetElectionTimer();
 
-            long lastLogIndex = await _logStore
-                .GetLastIndexAsync(cancellationToken).ConfigureAwait(false);
-            if (request.PreviousLogIndex > lastLogIndex)
+            AppendEntriesResponse? prefixResponse =
+                await MatchLogPrefixAsync(
+                    request,
+                    cancellationToken).ConfigureAwait(false);
+            if (prefixResponse is not null)
             {
-                return new AppendEntriesResponse(
-                    _currentTerm, false, 0, lastLogIndex + 1);
+                return prefixResponse;
             }
 
-            if (request.PreviousLogIndex > 0)
+            AppendEntriesResponse? conflictResponse =
+                await ValidateEntryConflictsAsync(
+                    request,
+                    cancellationToken).ConfigureAwait(false);
+            if (conflictResponse is not null)
             {
-                IRaftLogEntry? previousEntry =
-                    await _logStore.GetEntryAsync(
-                    request.PreviousLogIndex, cancellationToken)
-                    .ConfigureAwait(false);
-                if (previousEntry?.Term != request.PreviousLogTerm)
-                {
-                    long? conflictTerm = previousEntry?.Term;
-                    long conflictIndex = request.PreviousLogIndex;
-                    while (conflictIndex > 1)
-                    {
-                        IRaftLogEntry? precedingEntry =
-                            await _logStore.GetEntryAsync(
-                            conflictIndex - 1, cancellationToken)
-                            .ConfigureAwait(false);
-                        if (precedingEntry?.Term != conflictTerm)
-                        {
-                            break;
-                        }
-
-                        conflictIndex--;
-                    }
-
-                    return new AppendEntriesResponse(
-                        _currentTerm, false, 0, conflictIndex);
-                }
-            }
-            else if (request.PreviousLogTerm != 0)
-            {
-                return new AppendEntriesResponse(_currentTerm, false, 0, 1);
+                return conflictResponse;
             }
 
-            long expectedIndex = request.PreviousLogIndex + 1;
-            foreach (IRaftLogEntry entry in request.Entries)
-            {
-                if (entry.Index != expectedIndex || entry.Term > request.Term)
-                {
-                    return new AppendEntriesResponse(
-                        _currentTerm, false, 0, expectedIndex);
-                }
-
-                expectedIndex++;
-            }
-
-            foreach (IRaftLogEntry entry in request.Entries)
-            {
-                IRaftLogEntry? existing =
-                    await _logStore.GetEntryAsync(
-                    entry.Index, cancellationToken).ConfigureAwait(false);
-                if (existing is not null && existing.Term != entry.Term)
-                {
-                    // Raft never permits replacing an entry already committed.
-                    if (entry.Index <= _commitIndex)
-                    {
-                        return new AppendEntriesResponse(
-                            _currentTerm, false, 0, entry.Index);
-                    }
-                }
-            }
-
-            expectedIndex = request.PreviousLogIndex + 1;
-            foreach (IRaftLogEntry entry in request.Entries)
-            {
-                IRaftLogEntry? existing =
-                    await _logStore.GetEntryAsync(
-                    entry.Index, cancellationToken).ConfigureAwait(false);
-                if (existing is not null && existing.Term != entry.Term)
-                {
-                    // Delete only the conflicting suffix, then append the
-                    // leader's replacement entries at the same indexes.
-                    await _logStore.TruncateFromAsync(
-                        entry.Index, cancellationToken).ConfigureAwait(false);
-                    existing = null;
-                }
-
-                if (existing is null)
-                {
-                    await _logStore.AppendAsync(
-                        entry, cancellationToken).ConfigureAwait(false);
-                }
-
-                expectedIndex++;
-            }
-
-            long matchIndex = expectedIndex - 1;
+            long matchIndex = await AppendEntriesBatchAsync(
+                request,
+                cancellationToken).ConfigureAwait(false);
             long currentLastIndex = await _logStore
                 .GetLastIndexAsync(cancellationToken).ConfigureAwait(false);
             // A follower commits no farther than the leader's commit point or
@@ -904,6 +825,207 @@ public sealed class RaftNode
         {
             _gate.Release();
         }
+    }
+
+    /// <summary>
+    /// Checks that an append-entries request has valid identifiers and values.
+    /// </summary>
+    /// <param name="request">
+    /// The append-entries request to validate.
+    /// </param>
+    /// <returns>
+    /// True when the request is structurally valid.
+    /// </returns>
+    private bool IsValidAppendEntriesRequest(
+        AppendEntriesRequest request)
+    {
+        return _members.Contains(request.LeaderId)
+            && request.Term >= 0
+            && request.PreviousLogIndex >= 0
+            && request.PreviousLogTerm >= 0
+            && request.PreviousLogTerm <= request.Term
+            && request.LeaderCommit >= 0
+            && request.Entries is not null;
+    }
+
+    /// <summary>
+    /// Matches the request prefix and validates batch indexes and terms.
+    /// </summary>
+    /// <param name="request">
+    /// The append-entries request to match.
+    /// </param>
+    /// <param name="cancellationToken">
+    /// A token that cancels the operation.
+    /// </param>
+    /// <returns>
+    /// A failure response, or null when the prefix is valid.
+    /// </returns>
+    private async ValueTask<AppendEntriesResponse?> MatchLogPrefixAsync(
+        AppendEntriesRequest request,
+        CancellationToken cancellationToken)
+    {
+        long lastLogIndex = await _logStore
+            .GetLastIndexAsync(cancellationToken).ConfigureAwait(false);
+        if (request.PreviousLogIndex > lastLogIndex)
+        {
+            return new AppendEntriesResponse(
+                _currentTerm, false, 0, lastLogIndex + 1);
+        }
+
+        if (request.PreviousLogIndex > 0)
+        {
+            IRaftLogEntry? previousEntry =
+                await _logStore.GetEntryAsync(
+                    request.PreviousLogIndex,
+                    cancellationToken).ConfigureAwait(false);
+            if (previousEntry?.Term != request.PreviousLogTerm)
+            {
+                long conflictIndex =
+                    await FindConflictIndexAsync(
+                        request.PreviousLogIndex,
+                        previousEntry?.Term,
+                        cancellationToken).ConfigureAwait(false);
+                return new AppendEntriesResponse(
+                    _currentTerm, false, 0, conflictIndex);
+            }
+        }
+        else if (request.PreviousLogTerm != 0)
+        {
+            return new AppendEntriesResponse(
+                _currentTerm, false, 0, 1);
+        }
+
+        long expectedIndex = request.PreviousLogIndex + 1;
+        foreach (IRaftLogEntry entry in request.Entries)
+        {
+            if (entry.Index != expectedIndex
+                || entry.Term > request.Term)
+            {
+                return new AppendEntriesResponse(
+                    _currentTerm, false, 0, expectedIndex);
+            }
+
+            expectedIndex++;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Finds the first index of a conflicting term in the local log.
+    /// </summary>
+    /// <param name="startIndex">
+    /// The known conflicting index.
+    /// </param>
+    /// <param name="conflictTerm">
+    /// The term stored at the conflicting index.
+    /// </param>
+    /// <param name="cancellationToken">
+    /// A token that cancels the operation.
+    /// </param>
+    /// <returns>
+    /// The first index with the conflicting term.
+    /// </returns>
+    private async ValueTask<long> FindConflictIndexAsync(
+        long startIndex,
+        long? conflictTerm,
+        CancellationToken cancellationToken)
+    {
+        long conflictIndex = startIndex;
+        while (conflictIndex > 1)
+        {
+            IRaftLogEntry? precedingEntry =
+                await _logStore.GetEntryAsync(
+                    conflictIndex - 1,
+                    cancellationToken).ConfigureAwait(false);
+            if (precedingEntry?.Term != conflictTerm)
+            {
+                break;
+            }
+
+            conflictIndex--;
+        }
+
+        return conflictIndex;
+    }
+
+    /// <summary>
+    /// Rejects attempts to replace an entry that is already committed.
+    /// </summary>
+    /// <param name="request">
+    /// The append-entries request containing replacement entries.
+    /// </param>
+    /// <param name="cancellationToken">
+    /// A token that cancels the operation.
+    /// </param>
+    /// <returns>
+    /// A failure response, or null when replacements are allowed.
+    /// </returns>
+    private async ValueTask<AppendEntriesResponse?>
+        ValidateEntryConflictsAsync(
+        AppendEntriesRequest request,
+        CancellationToken cancellationToken)
+    {
+        foreach (IRaftLogEntry entry in request.Entries)
+        {
+            IRaftLogEntry? existing =
+                await _logStore.GetEntryAsync(
+                    entry.Index,
+                    cancellationToken).ConfigureAwait(false);
+            if (existing is not null
+                && existing.Term != entry.Term
+                && entry.Index <= _commitIndex)
+            {
+                return new AppendEntriesResponse(
+                    _currentTerm, false, 0, entry.Index);
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Replaces conflicting suffixes and appends missing entries.
+    /// </summary>
+    /// <param name="request">
+    /// The append-entries request to apply.
+    /// </param>
+    /// <param name="cancellationToken">
+    /// A token that cancels the operation.
+    /// </param>
+    /// <returns>
+    /// The highest log index covered by the batch.
+    /// </returns>
+    private async ValueTask<long> AppendEntriesBatchAsync(
+        AppendEntriesRequest request,
+        CancellationToken cancellationToken)
+    {
+        long expectedIndex = request.PreviousLogIndex + 1;
+        foreach (IRaftLogEntry entry in request.Entries)
+        {
+            IRaftLogEntry? existing =
+                await _logStore.GetEntryAsync(
+                    entry.Index,
+                    cancellationToken).ConfigureAwait(false);
+            if (existing is not null && existing.Term != entry.Term)
+            {
+                await _logStore.TruncateFromAsync(
+                    entry.Index,
+                    cancellationToken).ConfigureAwait(false);
+                existing = null;
+            }
+
+            if (existing is null)
+            {
+                await _logStore.AppendAsync(
+                    entry,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            expectedIndex++;
+        }
+
+        return expectedIndex - 1;
     }
 
     private void EnsurePeer(string peerId)
