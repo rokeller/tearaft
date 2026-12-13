@@ -51,7 +51,4 @@
         <PackageProjectUrl>$(RepositoryUrl)</PackageProjectUrl>
     </PropertyGroup>
 
-    <ItemGroup Label="NuSpec">
-        <None Include="$(MSBuildThisFileDirectory)docs/README.md" Pack="true" PackagePath="\" />
-    </ItemGroup>
 </Project>

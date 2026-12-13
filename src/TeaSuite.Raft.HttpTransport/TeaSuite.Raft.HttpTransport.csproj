@@ -1,0 +1,27 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\TeaSuite.Raft\TeaSuite.Raft.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <RootNamespace>TeaSuite.Raft</RootNamespace>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <Title>TeaSuite Raft HTTP transport</Title>
+    <PackageDescription>Implements Raft RPC transport using HTTP REST APIs.</PackageDescription>
+    <PackageTags>raft;consensus;distributed log;distributed state machine;transport;http</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup Label="NuSpec">
+    <None Include="$(MSBuildThisFileDirectory)README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+</Project>
