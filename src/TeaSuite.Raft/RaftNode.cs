@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Diagnostics;
 
 namespace TeaSuite.Raft;
@@ -15,7 +16,7 @@ public sealed class RaftNode
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly string _id;
-    private readonly HashSet<string> _members;
+    private readonly ImmutableHashSet<string> _members;
     private readonly IRaftLogStore _logStore;
     private readonly IRaftStateStore _stateStore;
     private readonly IRaftRpcTransport _rpcTransport;
@@ -81,7 +82,7 @@ public sealed class RaftNode
         ArgumentNullException.ThrowIfNull(rpcTransport);
 
         _id = id;
-        _members = new HashSet<string>(members, StringComparer.Ordinal);
+        _members = ImmutableHashSet.CreateRange(StringComparer.Ordinal, members);
         if (!_members.Contains(id))
         {
             throw new ArgumentException(
@@ -117,7 +118,6 @@ public sealed class RaftNode
         _currentTerm = persistentState.CurrentTerm;
         _votedFor = persistentState.VotedFor;
         _role = RaftRole.Follower;
-        ResetElectionTimer();
     }
 
     /// <summary>
@@ -180,8 +180,7 @@ public sealed class RaftNode
                 _gate.Release();
             }
 
-            using PeriodicTimer timer =
-                new(_options.HeartbeatInterval);
+            using PeriodicTimer timer = new(_options.HeartbeatInterval);
             while (await timer.WaitForNextTickAsync(cancellationToken)
                 .ConfigureAwait(false))
             {
@@ -195,26 +194,6 @@ public sealed class RaftNode
         {
             Volatile.Write(ref _isRunning, 0);
         }
-    }
-
-    /// <summary>
-    /// Starts a new election term and requests votes from peers.
-    /// </summary>
-    /// <remarks>
-    /// The term and self-vote are persisted before vote requests are sent.
-    /// For a single-member cluster, the self-vote is already a majority.
-    /// </remarks>
-    /// <param name="cancellationToken">
-    /// A token that cancels the operation.
-    /// </param>
-    /// <returns>
-    /// A task that completes after vote requests and responses are processed.
-    /// </returns>
-    public async ValueTask BeginElectionAsync(
-        CancellationToken cancellationToken = default)
-    {
-        await StartElectionAsync(false, cancellationToken)
-            .ConfigureAwait(false);
     }
 
     /// <summary>
@@ -328,8 +307,7 @@ public sealed class RaftNode
                 : await _logStore.GetEntryAsync(
                     lastLogIndex, cancellationToken).ConfigureAwait(false);
             long localLastLogTerm = lastEntry?.Term ?? 0;
-            // Raft compares last-log terms first, then indexes when terms
-            // match.
+            // Raft compares last-log terms first, then indexes when terms match.
             bool candidateLogIsUpToDate =
                 request.LastLogTerm > localLastLogTerm
                 || (request.LastLogTerm == localLastLogTerm
@@ -409,25 +387,6 @@ public sealed class RaftNode
             await ReplicatePeersAsync(false, cancellationToken)
                 .ConfigureAwait(false);
         }
-    }
-
-    /// <summary>
-    /// Sends append-entries requests to peers to replicate the log or send
-    /// heartbeats.
-    /// </summary>
-    /// <remarks>
-    /// Transport exceptions propagate to the caller.
-    /// </remarks>
-    /// <param name="cancellationToken">
-    /// A token that cancels the operation.
-    /// </param>
-    /// <exception cref="InvalidOperationException">
-    /// Thrown when this node is not leader.
-    /// </exception>
-    public ValueTask ReplicateAsync(
-        CancellationToken cancellationToken = default)
-    {
-        return ReplicatePeersAsync(true, cancellationToken);
     }
 
     private async ValueTask ReplicatePeersAsync(
@@ -706,7 +665,7 @@ public sealed class RaftNode
                 fromIndex, cancellationToken).ConfigureAwait(false);
             int committedCount = (int)Math.Min(
                 entries.Count, _commitIndex - fromIndex + 1);
-            return entries.Take(committedCount).ToArray();
+            return entries.Take(committedCount).ToList();
         }
         finally
         {

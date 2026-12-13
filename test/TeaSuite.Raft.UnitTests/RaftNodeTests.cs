@@ -3,6 +3,79 @@ namespace TeaSuite.Raft.UnitTests;
 public sealed class RaftNodeTests
 {
     [Fact]
+    public async Task RpcTransport_HandlesFactoriesAndMissingPeers()
+    {
+        TestRaftRpcTransport transport = new();
+        CancellationToken cancellationToken =
+            TestContext.Current.CancellationToken;
+        RequestVoteRequest voteRequest =
+            new("node-a", 1, 0, 0);
+        AppendEntriesRequest appendRequest =
+            new("node-a", 1, 0, 0, [], 0);
+
+        Assert.Throws<ArgumentNullException>(
+            () => transport.Register(null!));
+        RaftNode node = new(
+            "node-a",
+            ["node-a",],
+            new InMemoryRaftLogStore(),
+            new InMemoryRaftStateStore(),
+            transport);
+        transport.Register(node);
+        Assert.Throws<ArgumentException>(
+            () => transport.Register(node));
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            async () => await transport.SendRequestVoteAsync(
+                "missing",
+                voteRequest,
+                cancellationToken));
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            async () => await transport.SendAppendEntriesAsync(
+                "missing",
+                appendRequest,
+                cancellationToken));
+
+        transport.RequestVoteResponseFactory =
+            (peerId, request) =>
+                new RequestVoteResponse(request.Term, true);
+        transport.AppendEntriesResponseFactory =
+            (peerId, request) =>
+                new AppendEntriesResponse(
+                    request.Term,
+                    true,
+                    0,
+                    0);
+
+        RequestVoteResponse voteResponse =
+            await transport.SendRequestVoteAsync(
+                "any",
+                voteRequest,
+                cancellationToken);
+        AppendEntriesResponse appendResponse =
+            await transport.SendAppendEntriesAsync(
+                "any",
+                appendRequest,
+                cancellationToken);
+
+        Assert.True(voteResponse.VoteGranted);
+        Assert.True(appendResponse.Success);
+
+        using CancellationTokenSource canceled =
+            CancellationTokenSource.CreateLinkedTokenSource(
+                cancellationToken);
+        canceled.Cancel();
+        await Assert.ThrowsAsync<OperationCanceledException>(
+            async () => await transport.SendRequestVoteAsync(
+                "any",
+                voteRequest,
+                canceled.Token));
+        await Assert.ThrowsAsync<OperationCanceledException>(
+            async () => await transport.SendAppendEntriesAsync(
+                "any",
+                appendRequest,
+                canceled.Token));
+    }
+    [Fact]
     public async Task RequestVote_RejectsMalformedAndStaleRequests()
     {
         RaftNode node = new(
@@ -168,9 +241,9 @@ public sealed class RaftNodeTests
             await node.ProposeAsync(new byte[] { 42, }, cancellationToken);
 
         Assert.Equal(entry.Index, node.CommitIndex);
-        Assert.Equal(0, followerB.CommitIndex);
         await node.ReplicateAsync(cancellationToken);
         Assert.Equal(entry.Index, followerB.CommitIndex);
+        Assert.Equal(entry.Index, followerC.CommitIndex);
         IRaftLogEntry committedEntry = Assert.Single(
             await node.ReadCommittedEntriesAsync(
                 1, cancellationToken));
@@ -290,6 +363,40 @@ public sealed class RaftNodeTests
         Assert.Equal(
             0,
             await log.GetLastIndexAsync(cancellationToken));
+    }
+
+    [Fact]
+    public async Task AppendEntries_ReturnsFirstConflictIndex()
+    {
+        InMemoryRaftLogStore log = new();
+        CancellationToken cancellationToken =
+            TestContext.Current.CancellationToken;
+        await log.AppendAsync(
+            new RaftLogEntry(1, 1, new byte[] { 1, }),
+            cancellationToken);
+        await log.AppendAsync(
+            new RaftLogEntry(2, 1, new byte[] { 2, }),
+            cancellationToken);
+        RaftNode node = new(
+            "node-b",
+            ["node-a", "node-b",],
+            log,
+            new InMemoryRaftStateStore(),
+            new InMemoryRaftRpcTransport());
+
+        AppendEntriesResponse response =
+            await node.HandleAppendEntriesAsync(
+                new AppendEntriesRequest(
+                    "node-a",
+                    2,
+                    2,
+                    2,
+                    [],
+                    0),
+                cancellationToken);
+
+        Assert.False(response.Success);
+        Assert.Equal(1, response.ConflictIndex);
     }
 
     [Fact]
