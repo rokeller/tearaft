@@ -99,10 +99,57 @@ public sealed class RaftNodeTests
             await node.HandleRequestVoteAsync(
                 new RequestVoteRequest("node-a", 0, 0, 1),
                 cancellationToken);
+        RequestVoteResponse negativeIndex =
+            await node.HandleRequestVoteAsync(
+                new RequestVoteRequest("node-a", 1, -1, 0),
+                cancellationToken);
+        RequestVoteResponse negativeLastTerm =
+            await node.HandleRequestVoteAsync(
+                new RequestVoteRequest("node-a", 1, 0, -1),
+                cancellationToken);
 
         Assert.False(unknown.VoteGranted);
         Assert.False(stale.VoteGranted);
         Assert.False(overdueLog.VoteGranted);
+        Assert.False(negativeIndex.VoteGranted);
+        Assert.False(negativeLastTerm.VoteGranted);
+    }
+
+    [Fact]
+    public async Task RequestVote_RequiresUpToDateLogAndPersistsHigherTerm()
+    {
+        InMemoryRaftLogStore log = new();
+        await log.AppendAsync(
+            new RaftLogEntry(1, 1, new byte[] { 1, }),
+            TestContext.Current.CancellationToken);
+        InMemoryRaftStateStore stateStore = new();
+        RaftNode node = new(
+            "node-b",
+            ["node-a", "node-b",],
+            log,
+            stateStore,
+            new InMemoryRaftRpcTransport());
+        CancellationToken cancellationToken =
+            TestContext.Current.CancellationToken;
+
+        RequestVoteResponse outdated =
+            await node.HandleRequestVoteAsync(
+                new RequestVoteRequest("node-a", 2, 0, 0),
+                cancellationToken);
+        RequestVoteResponse upToDate =
+            await node.HandleRequestVoteAsync(
+                new RequestVoteRequest("node-a", 2, 1, 1),
+                cancellationToken);
+        RequestVoteResponse alreadyVoted =
+            await node.HandleRequestVoteAsync(
+                new RequestVoteRequest("node-b", 2, 1, 1),
+                cancellationToken);
+
+        Assert.False(outdated.VoteGranted);
+        Assert.True(upToDate.VoteGranted);
+        Assert.False(alreadyVoted.VoteGranted);
+        Assert.Equal(2, node.CurrentTerm);
+        Assert.Equal(new RaftPersistentState(2, "node-a"), stateStore.Load());
     }
 
     [Fact]

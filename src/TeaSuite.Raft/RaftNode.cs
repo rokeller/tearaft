@@ -281,56 +281,161 @@ public sealed class RaftNode
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (!_members.Contains(request.CandidateId)
-                || request.Term < 0
-                || request.LastLogIndex < 0
-                || request.LastLogTerm < 0
-                || request.LastLogTerm > request.Term)
-            {
-                return new RequestVoteResponse(_currentTerm, false);
-            }
-
-            if (request.Term > _currentTerm)
-            {
-                UpdateTerm(request.Term);
-            }
-
-            if (request.Term < _currentTerm)
-            {
-                return new RequestVoteResponse(_currentTerm, false);
-            }
-
-            long lastLogIndex = await _logStore
-                .GetLastIndexAsync(cancellationToken).ConfigureAwait(false);
-            IRaftLogEntry? lastEntry = lastLogIndex == 0
-                ? null
-                : await _logStore.GetEntryAsync(
-                    lastLogIndex, cancellationToken).ConfigureAwait(false);
-            long localLastLogTerm = lastEntry?.Term ?? 0;
-            // Raft compares last-log terms first, then indexes when terms match.
-            bool candidateLogIsUpToDate =
-                request.LastLogTerm > localLastLogTerm
-                || (request.LastLogTerm == localLastLogTerm
-                    && request.LastLogIndex >= lastLogIndex);
-            bool canVote =
-                _votedFor is null || _votedFor == request.CandidateId;
-            if (candidateLogIsUpToDate && canVote)
-            {
-                _stateStore.Save(new RaftPersistentState(
-                    _currentTerm, request.CandidateId));
-                _votedFor = request.CandidateId;
-                _role = RaftRole.Follower;
-                _leaderId = null;
-                ResetElectionTimer();
-                return new RequestVoteResponse(_currentTerm, true);
-            }
-
-            return new RequestVoteResponse(_currentTerm, false);
+            return await ProcessVoteRequestAsync(
+                request,
+                cancellationToken).ConfigureAwait(false);
         }
         finally
         {
             _gate.Release();
         }
+    }
+
+    /// <summary>
+    /// Validates and processes a vote request while holding the node gate.
+    /// </summary>
+    /// <param name="request">
+    /// The candidate's term and last-log metadata.
+    /// </param>
+    /// <param name="cancellationToken">
+    /// A token that cancels storage operations.
+    /// </param>
+    /// <returns>
+    /// The response carrying this node's current term and vote.
+    /// </returns>
+    private async ValueTask<RequestVoteResponse> ProcessVoteRequestAsync(
+        RequestVoteRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (!IsValidVoteRequest(request))
+        {
+            return CreateVoteResponse(false);
+        }
+
+        if (request.Term > _currentTerm)
+        {
+            UpdateTerm(request.Term);
+        }
+
+        if (request.Term < _currentTerm)
+        {
+            return CreateVoteResponse(false);
+        }
+
+        (long lastLogIndex, long lastLogTerm) =
+            await GetLastLogMetadataAsync(cancellationToken)
+                .ConfigureAwait(false);
+        if (!IsCandidateLogUpToDate(request, lastLogIndex, lastLogTerm)
+            || !CanVoteFor(request.CandidateId))
+        {
+            return CreateVoteResponse(false);
+        }
+
+        PersistVote(request.CandidateId);
+        return CreateVoteResponse(true);
+    }
+
+    /// <summary>
+    /// Checks candidate membership and request metadata constraints.
+    /// </summary>
+    /// <param name="request">
+    /// The vote request to validate.
+    /// </param>
+    /// <returns>
+    /// True when the request contains valid candidate metadata.
+    /// </returns>
+    private bool IsValidVoteRequest(RequestVoteRequest request)
+    {
+        return _members.Contains(request.CandidateId)
+            && request.Term >= 0
+            && request.LastLogIndex >= 0
+            && request.LastLogTerm >= 0
+            && request.LastLogTerm <= request.Term;
+    }
+
+    /// <summary>
+    /// Reads the current last log index and its term.
+    /// </summary>
+    /// <param name="cancellationToken">
+    /// A token that cancels storage operations.
+    /// </param>
+    /// <returns>
+    /// The last log index and term, using zeroes for an empty log.
+    /// </returns>
+    private async ValueTask<(long Index, long Term)>
+        GetLastLogMetadataAsync(CancellationToken cancellationToken)
+    {
+        long lastLogIndex = await _logStore
+            .GetLastIndexAsync(cancellationToken).ConfigureAwait(false);
+        if (lastLogIndex == 0)
+        {
+            return (0, 0);
+        }
+
+        IRaftLogEntry? lastEntry = await _logStore.GetEntryAsync(
+            lastLogIndex,
+            cancellationToken).ConfigureAwait(false);
+        return (lastLogIndex, lastEntry?.Term ?? 0);
+    }
+
+    /// <summary>
+    /// Compares candidate log metadata using Raft's freshness ordering.
+    /// </summary>
+    /// <param name="request">
+    /// The candidate's vote request.
+    /// </param>
+    /// <param name="lastLogIndex">
+    /// This node's last log index.
+    /// </param>
+    /// <param name="lastLogTerm">
+    /// This node's last log term.
+    /// </param>
+    /// <returns>
+    /// True when the candidate's log is at least as up-to-date.
+    /// </returns>
+    private static bool IsCandidateLogUpToDate(
+        RequestVoteRequest request,
+        long lastLogIndex,
+        long lastLogTerm)
+    {
+        return request.LastLogTerm > lastLogTerm
+            || (request.LastLogTerm == lastLogTerm
+                && request.LastLogIndex >= lastLogIndex);
+    }
+
+    /// <summary>
+    /// Checks whether this node may vote for the candidate in this term.
+    /// </summary>
+    /// <param name="candidateId">
+    /// The candidate requesting the vote.
+    /// </param>
+    /// <returns>
+    /// True when no vote has been cast or this candidate already has it.
+    /// </returns>
+    private bool CanVoteFor(string candidateId)
+    {
+        return _votedFor is null || _votedFor == candidateId;
+    }
+
+    /// <summary>
+    /// Persists a granted vote and updates follower election state.
+    /// </summary>
+    /// <param name="candidateId">
+    /// The candidate receiving this node's vote.
+    /// </param>
+    private void PersistVote(string candidateId)
+    {
+        _stateStore.Save(new RaftPersistentState(
+            _currentTerm, candidateId));
+        _votedFor = candidateId;
+        _role = RaftRole.Follower;
+        _leaderId = null;
+        ResetElectionTimer();
+    }
+
+    private RequestVoteResponse CreateVoteResponse(bool granted)
+    {
+        return new RequestVoteResponse(_currentTerm, granted);
     }
 
     /// <summary>
