@@ -1,0 +1,5 @@
+# Use forego to run `go install github.com/ddollar/forego@latest`
+# Run with `dotnet build && forego start -f examples/KeyValueStore.Http/Procfile`
+node1: dotnet run --project examples/KeyValueStore.Http --no-build -- --Raft:Id 0 --urls "http://localhost:6121"
+node2: dotnet run --project examples/KeyValueStore.Http --no-build -- --Raft:Id 1 --urls "http://localhost:6122"
+node3: dotnet run --project examples/KeyValueStore.Http --no-build -- --Raft:Id 2 --urls "http://localhost:6123"
