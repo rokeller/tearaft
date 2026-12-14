@@ -181,11 +181,18 @@ internal sealed class Node
         return Results.Ok(
             new
             {
-                _node.Id,
-                _node.CurrentTerm,
-                Role = _node.Role.ToString(),
-                _node.LeaderId,
-                _node.CommitIndex,
+                node = new
+                {
+                    _node.Id,
+                    _node.CurrentTerm,
+                    Role = _node.Role.ToString(),
+                    _node.LeaderId,
+                    _node.CommitIndex,
+                },
+                store = new
+                {
+                    keys = _kv.Count,
+                },
             }
         );
     }
