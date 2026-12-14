@@ -1,0 +1,27 @@
+@KeyValueStore.Http_HostAddress = http://localhost:6121
+GET {{KeyValueStore.Http_HostAddress}}/openapi/v1.json
+Accept: application/json
+###
+GET {{KeyValueStore.Http_HostAddress}}/raft/status/
+Accept: application/json
+###
+PUT {{KeyValueStore.Http_HostAddress}}/v1.0/kv/my-key
+Accept: application/json
+Content-Type: application/json
+
+"this-is-my-other-value-2"
+###
+PUT {{KeyValueStore.Http_HostAddress}}/v1.0/kv/my-other-key
+Accept: application/json
+Content-Type: application/json
+
+"value-001"
+###
+DELETE {{KeyValueStore.Http_HostAddress}}/v1.0/kv/my-other-key
+Accept: application/json
+###
+GET {{KeyValueStore.Http_HostAddress}}/v1.0/kv/my-key
+Accept: application/json
+###
+GET {{KeyValueStore.Http_HostAddress}}/v1.0/kv/my-other-key
+Accept: application/json
