@@ -28,11 +28,15 @@ await node.RunAsync(stoppingToken);
 ```
 
 `ProposeAsync` returns the new log entry. A proposal becomes visible through
-`ReadCommittedEntriesAsync` only after a quorum has replicated it. Heartbeat
-and election timeouts default to 50 ms and randomized 150-300 ms respectively;
-configure them with `RaftNodeOptions`. This package does not provide a concrete
-network transport, dynamic membership, or state-machine application;
-applications own those integration concerns.
+`ReadCommittedEntriesAsync` only after a quorum has replicated it. Leaders
+append a current-term no-op when elected, allowing previously replicated
+entries from earlier terms to become committed without waiting for a client
+proposal. No-op entries appear in committed-entry reads and must be skipped by
+the application state machine (`entry.IsNoOp`). Heartbeat and election timeouts
+default to 50 ms and randomized 150-300 ms respectively; configure them with
+`RaftNodeOptions`. This package does not provide a concrete network transport,
+dynamic membership, or state-machine application; applications own those
+integration concerns.
 
 `InMemoryRaftRpcTransport` is provided for test applications that run multiple
 Raft nodes inside the same process. It dispatches RPCs directly to registered

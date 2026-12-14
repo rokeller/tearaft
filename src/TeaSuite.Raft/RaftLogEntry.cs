@@ -21,7 +21,19 @@ public sealed class RaftLogEntry : IRaftLogEntry
     /// <exception cref="ArgumentOutOfRangeException">
     /// Thrown when the index is less than one or the term is negative.
     /// </exception>
-    public RaftLogEntry(long index, long term, ReadOnlyMemory<byte> command)
+    public RaftLogEntry(
+        long index,
+        long term,
+        ReadOnlyMemory<byte> command)
+        : this(index, term, command, false)
+    {
+    }
+
+    private RaftLogEntry(
+        long index,
+        long term,
+        ReadOnlyMemory<byte> command,
+        bool isNoOp)
     {
         if (index < 1)
         {
@@ -34,9 +46,35 @@ public sealed class RaftLogEntry : IRaftLogEntry
             throw new ArgumentOutOfRangeException(nameof(term));
         }
 
+        if (isNoOp && !command.IsEmpty)
+        {
+            throw new ArgumentException(
+                "A no-op entry cannot contain command data.",
+                nameof(command));
+        }
+
         Index = index;
         Term = term;
         _command = command.ToArray();
+        IsNoOp = isNoOp;
+    }
+
+    /// <summary>
+    /// Creates a no-op entry used by a Raft leader to establish a current-term
+    /// commit point.
+    /// </summary>
+    /// <param name="index">
+    /// The one-based log index.
+    /// </param>
+    /// <param name="term">
+    /// The non-negative term that created the entry.
+    /// </param>
+    /// <returns>
+    /// A no-op entry with no command data.
+    /// </returns>
+    public static RaftLogEntry CreateNoOp(long index, long term)
+    {
+        return new RaftLogEntry(index, term, ReadOnlyMemory<byte>.Empty, true);
     }
 
     /// <inheritdoc />
@@ -47,4 +85,7 @@ public sealed class RaftLogEntry : IRaftLogEntry
 
     /// <inheritdoc />
     public ReadOnlyMemory<byte> Command => _command;
+
+    /// <inheritdoc />
+    public bool IsNoOp { get; }
 }

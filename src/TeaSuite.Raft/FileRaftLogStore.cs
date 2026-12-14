@@ -141,7 +141,8 @@ public sealed class FileRaftLogStore : IRaftLogStore, IDisposable
             BinaryPrimitives.WriteInt64LittleEndian(
                 record[(HeaderSize + sizeof(long))..], entry.Term);
             BinaryPrimitives.WriteInt32LittleEndian(
-                record[(HeaderSize + sizeof(long) * 2)..], command.Length);
+                record[(HeaderSize + sizeof(long) * 2)..],
+                entry.IsNoOp ? -1 : command.Length);
             command.CopyTo(record[(HeaderSize + EntryMetadataSize)..]);
 
             long offset = _stream.Length;
@@ -149,7 +150,10 @@ public sealed class FileRaftLogStore : IRaftLogStore, IDisposable
             _stream.Write(record);
             _stream.Flush(flushToDisk: true);
             _offsets.Add(offset);
-            _entries.Add(new RaftLogEntry(entry.Index, entry.Term, entry.Command));
+            _entries.Add(entry.IsNoOp
+                ? RaftLogEntry.CreateNoOp(entry.Index, entry.Term)
+                : new RaftLogEntry(
+                    entry.Index, entry.Term, entry.Command));
         }
 
         return ValueTask.CompletedTask;
@@ -246,7 +250,10 @@ public sealed class FileRaftLogStore : IRaftLogStore, IDisposable
                 record[sizeof(long)..]);
             int commandLength = BinaryPrimitives.ReadInt32LittleEndian(
                 record[(sizeof(long) * 2)..]);
-            if (commandLength != recordSize - EntryMetadataSize // size mismatch
+            bool isNoOp = commandLength == -1
+                && recordSize == EntryMetadataSize;
+            if ((!isNoOp
+                    && commandLength != recordSize - EntryMetadataSize) // size mismatch
                 || index != _entries.Count + 1L // index mismatch
                 || term < 0) // term mismatch
             {
@@ -255,8 +262,12 @@ public sealed class FileRaftLogStore : IRaftLogStore, IDisposable
             }
 
             _offsets.Add(recordOffset);
-            _entries.Add(new RaftLogEntry(
-                index, term, bufRecord.Memory[EntryMetadataSize..recordSize]));
+            _entries.Add(isNoOp
+                ? RaftLogEntry.CreateNoOp(index, term)
+                : new RaftLogEntry(
+                    index,
+                    term,
+                    bufRecord.Memory[EntryMetadataSize..recordSize]));
         }
 
         _stream.Position = _stream.Length;

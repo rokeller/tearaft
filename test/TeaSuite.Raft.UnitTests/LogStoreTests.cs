@@ -95,6 +95,40 @@ public sealed class LogStoreTests
     }
 
     [Fact]
+    public async Task FileStore_PersistsNoOpEntryKind()
+    {
+        string directory = Path.Combine(
+            Path.GetTempPath(), $"teasuite-raft-{Guid.NewGuid():N}");
+        string filePath = Path.Combine(directory, "raft.log");
+        CancellationToken cancellationToken =
+            TestContext.Current.CancellationToken;
+        try
+        {
+            using (FileRaftLogStore store = new(filePath))
+            {
+                await store.AppendAsync(
+                    RaftLogEntry.CreateNoOp(1, 2),
+                    cancellationToken);
+            }
+
+            using FileRaftLogStore reopened = new(filePath);
+            IRaftLogEntry? entry =
+                await reopened.GetEntryAsync(1, cancellationToken);
+
+            Assert.NotNull(entry);
+            Assert.True(entry.IsNoOp);
+            Assert.Empty(entry.Command.ToArray());
+        }
+        finally
+        {
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
     public async Task FileStore_RecoversCompleteEntriesAfterTruncatedTail()
     {
         string directory = Path.Combine(

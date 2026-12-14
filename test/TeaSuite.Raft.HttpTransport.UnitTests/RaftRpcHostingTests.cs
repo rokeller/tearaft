@@ -47,6 +47,23 @@ public sealed class RaftRpcHostingTests
         Assert.True(append.Success);
         Assert.Equal(1, append.MatchIndex);
 
+        AppendEntriesResponse noOpAppend =
+            await transport.SendAppendEntriesAsync(
+                "node-a",
+                new AppendEntriesRequest(
+                    "node-a",
+                    1,
+                    1,
+                    1,
+                    [RaftLogEntry.CreateNoOp(2, 1)],
+                    2),
+                cancellationToken);
+        Assert.True(noOpAppend.Success);
+        IReadOnlyList<IRaftLogEntry> committedEntries =
+            await node.ReadCommittedEntriesAsync(1, cancellationToken);
+        Assert.Equal(2, committedEntries.Count);
+        Assert.True(committedEntries[1].IsNoOp);
+
         using HttpResponseMessage invalidResponse =
             await client.PostAsJsonAsync(
                 new Uri(address, "/raft/append-entries"),

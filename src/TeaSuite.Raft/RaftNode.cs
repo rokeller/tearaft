@@ -741,7 +741,9 @@ public sealed class RaftNode
     /// A token that cancels the operation.
     /// </param>
     /// <returns>
-    /// Committed entries at or after <paramref name="fromIndex"/>.
+    /// Committed entries at or after <paramref name="fromIndex"/>. Entries
+    /// marked <see cref="IRaftLogEntry.IsNoOp"/> <b>must not</b> be applied to
+    /// the state machine.
     /// </returns>
     /// <exception cref="ArgumentOutOfRangeException">
     /// Thrown when <paramref name="fromIndex"/> is less than one.
@@ -1140,10 +1142,23 @@ public sealed class RaftNode
     private async ValueTask BecomeLeaderAsync(
         CancellationToken cancellationToken)
     {
+        long lastLogIndex = await _logStore
+            .GetLastIndexAsync(cancellationToken).ConfigureAwait(false);
+        long barrierIndex = lastLogIndex + 1;
+        // A current-term no-op lets a quorum commit the preceding log even
+        // when every existing entry belongs to an earlier term.
+        await _logStore.AppendAsync(
+            RaftLogEntry.CreateNoOp(barrierIndex, _currentTerm),
+            cancellationToken).ConfigureAwait(false);
+
         _role = RaftRole.Leader;
         _leaderId = _id;
-        long next = await _logStore
-            .GetLastIndexAsync(cancellationToken).ConfigureAwait(false) + 1;
+        if (MajorityCount == 1)
+        {
+            _commitIndex = barrierIndex;
+        }
+
+        long next = barrierIndex;
         foreach (string member in _members)
         {
             if (member != _id)

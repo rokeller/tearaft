@@ -14,31 +14,41 @@ namespace TeaSuite.Raft;
 /// <param name="Command">
 /// The opaque command bytes.
 /// </param>
+/// <param name="IsNoOp">
+/// Whether the entry is an internal no-op.
+/// </param>
 public sealed record RaftLogEntryMessage(
     long Index,
     long Term,
-    byte[]? Command)
+    byte[]? Command,
+    bool IsNoOp = false)
 {
     internal static RaftLogEntryMessage FromEntry(IRaftLogEntry entry)
     {
         ArgumentNullException.ThrowIfNull(entry);
 
-        return new RaftLogEntryMessage(
+        return new(
             entry.Index,
             entry.Term,
-            entry.Command.ToArray());
+            entry.Command.ToArray(),
+            entry.IsNoOp);
     }
 
     internal bool TryCreateEntry(
         [NotNullWhen(true)] out IRaftLogEntry? entry)
     {
-        if (Index < 1 || Term < 0 || Command is null)
+        if (Index < 1
+            || Term < 0
+            || Command is null
+            || (IsNoOp && Command.Length != 0))
         {
             entry = null;
             return false;
         }
 
-        entry = new RaftLogEntry(Index, Term, Command);
+        entry = IsNoOp
+            ? RaftLogEntry.CreateNoOp(Index, Term)
+            : new RaftLogEntry(Index, Term, Command);
         return true;
     }
 }

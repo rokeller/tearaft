@@ -257,7 +257,7 @@ public sealed class RaftNodeTests
     public async Task Candidate_CommitsAfterMajorityReplicatesCurrentTermEntry()
     {
         InMemoryRaftLogStore log = new();
-        InMemoryRaftRpcTransport transport = new();
+        TestRaftRpcTransport transport = new();
         RaftNode node = new(
             "node-a",
             ["node-a", "node-b", "node-c",],
@@ -291,14 +291,18 @@ public sealed class RaftNodeTests
         await node.ReplicateAsync(cancellationToken);
         Assert.Equal(entry.Index, followerB.CommitIndex);
         Assert.Equal(entry.Index, followerC.CommitIndex);
-        IRaftLogEntry committedEntry = Assert.Single(
+        IReadOnlyList<IRaftLogEntry> committedEntries =
             await node.ReadCommittedEntriesAsync(
-                1, cancellationToken));
-        Assert.Equal(new byte[] { 42, }, committedEntry.Command.ToArray());
+                1, cancellationToken);
+        Assert.Equal(2, committedEntries.Count);
+        Assert.True(committedEntries[0].IsNoOp);
+        Assert.Equal(
+            new byte[] { 42, },
+            committedEntries[1].Command.ToArray());
     }
 
     [Fact]
-    public async Task Election_ReplicatesLeaderLogAfterFollowerConflict()
+    public async Task Election_CommitsRecoveredPriorTermLogWithNoOp()
     {
         CancellationToken cancellationToken =
             TestContext.Current.CancellationToken;
@@ -311,7 +315,7 @@ public sealed class RaftNodeTests
             cancellationToken);
         InMemoryRaftStateStore leaderState = new();
         leaderState.Save(new RaftPersistentState(1, null));
-        InMemoryRaftRpcTransport transport = new();
+        TestRaftRpcTransport transport = new();
         RaftNode leader = new(
             "node-a",
             ["node-a", "node-b",],
@@ -331,7 +335,11 @@ public sealed class RaftNodeTests
         await leader.BeginElectionAsync(cancellationToken);
 
         Assert.Equal(RaftRole.Leader, leader.Role);
-        Assert.Equal(2, await followerLog.GetLastIndexAsync(
+        // The first request rejects the missing prefix; the second repairs it.
+        Assert.Equal(2, transport.AppendEntriesCount);
+        Assert.Equal(0, follower.CommitIndex);
+        await leader.ReplicateAsync(cancellationToken);
+        Assert.Equal(3, await followerLog.GetLastIndexAsync(
             cancellationToken));
         Assert.Equal(
             1,
@@ -339,6 +347,15 @@ public sealed class RaftNodeTests
         Assert.Equal(
             1,
             (await followerLog.GetEntryAsync(2, cancellationToken))!.Term);
+        IRaftLogEntry? leaderBarrier =
+            await followerLog.GetEntryAsync(3, cancellationToken);
+        Assert.True(leaderBarrier!.IsNoOp);
+        Assert.Equal(3, leader.CommitIndex);
+        Assert.Equal(3, follower.CommitIndex);
+        IReadOnlyList<IRaftLogEntry> committedEntries =
+            await leader.ReadCommittedEntriesAsync(1, cancellationToken);
+        Assert.Equal(3, committedEntries.Count);
+        Assert.True(committedEntries[2].IsNoOp);
     }
 
     [Fact]
@@ -464,8 +481,11 @@ public sealed class RaftNodeTests
 
         Assert.Equal(RaftRole.Leader, node.Role);
         Assert.Equal(entry.Index, node.CommitIndex);
-        Assert.Single(await node.ReadCommittedEntriesAsync(
-            1, cancellationToken));
+        IReadOnlyList<IRaftLogEntry> committedEntries =
+            await node.ReadCommittedEntriesAsync(1, cancellationToken);
+        Assert.Equal(2, committedEntries.Count);
+        Assert.True(committedEntries[0].IsNoOp);
+        Assert.Equal(entry.Index, committedEntries[1].Index);
     }
 
     [Fact]

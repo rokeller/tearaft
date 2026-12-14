@@ -74,8 +74,12 @@ public sealed class InMemoryRaftLogStore : IRaftLogStore
                     $"got {entry.Index}.");
             }
 
-            _entries.Add(new RaftLogEntry(
-                entry.Index, entry.Term, entry.Command.ToArray()));
+            _entries.Add(entry.IsNoOp
+                ? RaftLogEntry.CreateNoOp(entry.Index, entry.Term)
+                : new RaftLogEntry(
+                    entry.Index,
+                    entry.Term,
+                    entry.Command.ToArray()));
         }
 
         return ValueTask.CompletedTask;

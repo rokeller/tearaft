@@ -19,4 +19,13 @@ public interface IRaftLogEntry
     /// Gets the serialized command carried by the entry.
     /// </summary>
     ReadOnlyMemory<byte> Command { get; }
+
+    /// <summary>
+    /// Gets whether this entry is an internal no-op used to establish a
+    /// leader's current-term commit point.
+    /// </summary>
+    /// <remarks>
+    /// State machines should not apply entries for which this is true.
+    /// </remarks>
+    bool IsNoOp { get; }
 }
