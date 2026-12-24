@@ -49,4 +49,32 @@ public interface IRaftRpcTransport
         string peerId,
         AppendEntriesRequest request,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Sends a snapshot installation request to a peer.
+    /// </summary>
+    /// <param name="peerId">
+    /// The destination cluster member.
+    /// </param>
+    /// <param name="request">
+    /// The snapshot installation request.
+    /// </param>
+    /// <param name="cancellationToken">
+    /// A token that cancels the operation.
+    /// </param>
+    /// <returns>
+    /// The peer's snapshot installation response.
+    /// </returns>
+    /// <exception cref="NotSupportedException">
+    /// Thrown when the transport does not support snapshot installation.
+    /// </exception>
+    ValueTask<InstallSnapshotResponse> SendInstallSnapshotAsync(
+        string peerId,
+        InstallSnapshotRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        throw new NotSupportedException(
+            "This transport does not support snapshot installation.");
+    }
 }

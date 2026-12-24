@@ -10,9 +10,10 @@ Each node needs an `IRaftLogStore` and an `IRaftStateStore`. In-memory stores
 are available for tests and ephemeral nodes; use `FileRaftLogStore` and
 `FileRaftStateStore` to persist a node's log and its term/vote across restarts.
 The log and state files must be unique to each node. The transport sends
-outbound vote and append-entries RPCs. The receiving application dispatches
-requests to the destination node's `HandleRequestVoteAsync` or
-`HandleAppendEntriesAsync` method and returns the resulting response.
+outbound vote, append-entries, and install-snapshot RPCs. The receiving
+application dispatches requests to the destination node's
+`HandleRequestVoteAsync`, `HandleAppendEntriesAsync`, or
+`HandleInstallSnapshotAsync` method and returns the resulting response.
 
 ```csharp
 // rpcTransport is the application's IRaftRpcTransport implementation.
@@ -37,6 +38,15 @@ default to 50 ms and randomized 150-300 ms respectively; configure them with
 `RaftNodeOptions`. This package does not provide a concrete network transport,
 dynamic membership, or state-machine application; applications own those
 integration concerns.
+
+Applications can compact a committed log prefix with
+`RaftNode.CreateSnapshotAsync`. The caller must serialize a consistent copy of
+its state machine after applying every committed entry through the requested
+index. On startup, read `GetSnapshotAsync`, restore that application state, and
+resume `ReadCommittedEntriesAsync` at `LastIncludedIndex + 1`. Configure the
+`snapshotInstaller` callback on `RaftNode` so a follower can apply snapshots
+received from its leader. The log store atomically persists the snapshot with
+its compacted prefix; `FileRaftLogStore` keeps both in its log file.
 
 `InMemoryRaftRpcTransport` is provided for test applications that run multiple
 Raft nodes inside the same process. It dispatches RPCs directly to registered

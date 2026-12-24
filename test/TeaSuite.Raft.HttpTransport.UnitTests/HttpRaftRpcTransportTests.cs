@@ -116,6 +116,52 @@ public sealed class HttpRaftRpcTransportTests
     }
 
     [Fact]
+    public async Task SendInstallSnapshotAsync_EncodesSnapshotData()
+    {
+        Uri? requestUri = null;
+        string? requestBody = null;
+        HttpMessageHandlerStub handler = new(
+                async (request, cancellationToken) =>
+                {
+                    requestUri = request.RequestUri;
+                    requestBody = await request.Content!.ReadAsStringAsync(
+                        cancellationToken);
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = JsonContent.Create(
+                            new InstallSnapshotResponse(3, true)),
+                    };
+                });
+        using HttpClient client = new(handler);
+        HttpRaftRpcTransport transport = new(
+                client,
+                _ => new Uri("https://node-b:8080"));
+
+        InstallSnapshotResponse response =
+                await transport.SendInstallSnapshotAsync(
+                    "node-b",
+                    new InstallSnapshotRequest(
+                        "node-a",
+                        3,
+                        new RaftSnapshot(7, 2, new byte[] { 1, 2, 3, })),
+                    TestContext.Current.CancellationToken);
+
+        Assert.Equal(
+                new Uri("https://node-b:8080/raft/install-snapshot"),
+                requestUri);
+        Assert.True(response.Success);
+        using JsonDocument document = JsonDocument.Parse(requestBody!);
+        Assert.Equal(
+                "AQID",
+                document.RootElement.GetProperty("data").GetString());
+        Assert.Equal(
+                7,
+                document.RootElement
+                    .GetProperty("lastIncludedIndex")
+                    .GetInt64());
+    }
+
+    [Fact]
     public async Task SendRequestVoteAsync_UsesHttpPeerAddress()
     {
         Uri? requestUri = null;

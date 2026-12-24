@@ -7,6 +7,20 @@ public sealed class InMemoryRaftLogStore : IRaftLogStore
 {
     private readonly Lock _gate = new();
     private readonly List<IRaftLogEntry> _entries = [];
+    private RaftSnapshot? _snapshot;
+
+    private long _baseIndex => _snapshot?.LastIncludedIndex ?? 0;
+
+    /// <inheritdoc />
+    public ValueTask<long> GetFirstIndexAsync(
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            return ValueTask.FromResult(_baseIndex + 1);
+        }
+    }
 
     /// <inheritdoc />
     public ValueTask<long> GetLastIndexAsync(
@@ -15,7 +29,18 @@ public sealed class InMemoryRaftLogStore : IRaftLogStore
         cancellationToken.ThrowIfCancellationRequested();
         lock (_gate)
         {
-            return ValueTask.FromResult((long)_entries.Count);
+            return ValueTask.FromResult(_baseIndex + _entries.Count);
+        }
+    }
+
+    /// <inheritdoc />
+    public ValueTask<RaftSnapshot?> GetSnapshotAsync(
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            return ValueTask.FromResult(_snapshot);
         }
     }
 
@@ -32,8 +57,14 @@ public sealed class InMemoryRaftLogStore : IRaftLogStore
 
         lock (_gate)
         {
+            if (index <= _baseIndex)
+            {
+                return ValueTask.FromResult<IRaftLogEntry?>(null);
+            }
+
+            long offset = index - _baseIndex - 1;
             return ValueTask.FromResult(
-                index <= _entries.Count ? _entries[(int)index - 1] : null);
+                offset < _entries.Count ? _entries[(int)offset] : null);
         }
     }
 
@@ -51,9 +82,16 @@ public sealed class InMemoryRaftLogStore : IRaftLogStore
 
         lock (_gate)
         {
-            IReadOnlyList<IRaftLogEntry> entries = index > _entries.Count
+            if (index <= _baseIndex)
+            {
+                throw new InvalidOperationException(
+                    $"Log entries through index {_baseIndex} are compacted.");
+            }
+
+            long offset = index - _baseIndex - 1;
+            IReadOnlyList<IRaftLogEntry> entries = offset >= _entries.Count
                 ? Array.Empty<RaftLogEntry>()
-                : _entries.Skip((int)index - 1).ToList();
+                : _entries.Skip((int)offset).ToList();
             return ValueTask.FromResult(entries);
         }
     }
@@ -67,10 +105,11 @@ public sealed class InMemoryRaftLogStore : IRaftLogStore
         cancellationToken.ThrowIfCancellationRequested();
         lock (_gate)
         {
-            if (entry.Index != _entries.Count + 1L)
+            long lastIndex = _baseIndex + _entries.Count;
+            if (entry.Index != lastIndex + 1)
             {
                 throw new InvalidOperationException(
-                    $"Expected log index {_entries.Count + 1}, " +
+                    $"Expected log index {lastIndex + 1}, " +
                     $"got {entry.Index}.");
             }
 
@@ -99,12 +138,58 @@ public sealed class InMemoryRaftLogStore : IRaftLogStore
 
         lock (_gate)
         {
-            if (index <= _entries.Count)
+            if (index <= _baseIndex)
+            {
+                throw new InvalidOperationException(
+                    "Cannot truncate an entry covered by the snapshot.");
+            }
+
+            long offset = index - _baseIndex - 1;
+            if (offset < _entries.Count)
             {
                 _entries.RemoveRange(
-                    (int)index - 1,
-                    _entries.Count - (int)index + 1);
+                    (int)offset,
+                    _entries.Count - (int)offset);
             }
+        }
+
+        return ValueTask.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    public ValueTask InstallSnapshotAsync(
+        RaftSnapshot snapshot,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            if (snapshot.LastIncludedIndex <= _baseIndex)
+            {
+                return ValueTask.CompletedTask;
+            }
+
+            long lastIndex = _baseIndex + _entries.Count;
+            IRaftLogEntry? boundaryEntry =
+                snapshot.LastIncludedIndex <= lastIndex
+                    ? _entries[(int)(
+                        snapshot.LastIncludedIndex - _baseIndex - 1)]
+                    : null;
+            bool retainSuffix = boundaryEntry?.Term
+                == snapshot.LastIncludedTerm;
+            if (retainSuffix)
+            {
+                _entries.RemoveRange(
+                    0,
+                    (int)(snapshot.LastIncludedIndex - _baseIndex));
+            }
+            else
+            {
+                _entries.Clear();
+            }
+
+            _snapshot = snapshot;
         }
 
         return ValueTask.CompletedTask;

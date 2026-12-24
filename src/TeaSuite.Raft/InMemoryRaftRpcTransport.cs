@@ -53,6 +53,18 @@ public class InMemoryRaftRpcTransport : IRaftRpcTransport
             request, cancellationToken);
     }
 
+    /// <inheritdoc />
+    public async virtual ValueTask<InstallSnapshotResponse>
+        SendInstallSnapshotAsync(
+        string peerId,
+        InstallSnapshotRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return await GetNode(peerId).HandleInstallSnapshotAsync(
+            request, cancellationToken);
+    }
+
     /// <summary>
     /// Gets the <see cref="RaftNode"/> for the given <paramref name="peerId"/>
     /// if it has been registered.

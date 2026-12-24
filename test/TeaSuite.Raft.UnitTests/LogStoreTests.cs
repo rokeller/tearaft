@@ -55,6 +55,122 @@ public sealed class LogStoreTests
     }
 
     [Fact]
+    public async Task InMemoryStore_CompactsPrefixAndRetainsMatchingSuffix()
+    {
+        InMemoryRaftLogStore store = new();
+        CancellationToken cancellationToken =
+            TestContext.Current.CancellationToken;
+        await store.AppendAsync(
+            new RaftLogEntry(1, 1, new byte[] { 1, }),
+            cancellationToken);
+        await store.AppendAsync(
+            new RaftLogEntry(2, 1, new byte[] { 2, }),
+            cancellationToken);
+        await store.AppendAsync(
+            new RaftLogEntry(3, 2, new byte[] { 3, }),
+            cancellationToken);
+
+        await store.InstallSnapshotAsync(
+            new RaftSnapshot(2, 1, new byte[] { 8, 9, }),
+            cancellationToken);
+
+        Assert.Equal(3, await store.GetFirstIndexAsync(cancellationToken));
+        Assert.Equal(3, await store.GetLastIndexAsync(cancellationToken));
+        Assert.Null(await store.GetEntryAsync(2, cancellationToken));
+        Assert.Equal(
+            new byte[] { 8, 9, },
+            (await store.GetSnapshotAsync(cancellationToken))!.Data.ToArray());
+        Assert.Equal(
+            new byte[] { 3, },
+            (await store.GetEntryAsync(3, cancellationToken))!
+                .Command.ToArray());
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await store.ReadFromAsync(2, cancellationToken));
+
+        await store.AppendAsync(
+            new RaftLogEntry(4, 2, new byte[] { 4, }),
+            cancellationToken);
+        await store.TruncateFromAsync(4, cancellationToken);
+        Assert.Equal(3, await store.GetLastIndexAsync(cancellationToken));
+    }
+
+    [Fact]
+    public async Task InMemoryStore_DropsSuffixWhenSnapshotBoundaryTermDiffers()
+    {
+        InMemoryRaftLogStore store = new();
+        CancellationToken cancellationToken =
+            TestContext.Current.CancellationToken;
+        await store.AppendAsync(
+            new RaftLogEntry(1, 1, new byte[] { 1, }),
+            cancellationToken);
+        await store.AppendAsync(
+            new RaftLogEntry(2, 1, new byte[] { 2, }),
+            cancellationToken);
+        await store.AppendAsync(
+            new RaftLogEntry(3, 2, new byte[] { 3, }),
+            cancellationToken);
+
+        await store.InstallSnapshotAsync(
+            new RaftSnapshot(2, 9, new byte[] { 8, }),
+            cancellationToken);
+
+        Assert.Equal(2, await store.GetLastIndexAsync(cancellationToken));
+        Assert.Equal(3, await store.GetFirstIndexAsync(cancellationToken));
+        Assert.Null(await store.GetEntryAsync(3, cancellationToken));
+    }
+
+    [Fact]
+    public async Task FileStore_PersistsSnapshotAndCompactedSuffix()
+    {
+        string directory = Path.Combine(
+            Path.GetTempPath(), $"teasuite-raft-{Guid.NewGuid():N}");
+        string filePath = Path.Combine(directory, "raft.log");
+        CancellationToken cancellationToken =
+            TestContext.Current.CancellationToken;
+        try
+        {
+            using (FileRaftLogStore store = new(filePath))
+            {
+                for (long index = 1; index <= 3; index++)
+                {
+                    await store.AppendAsync(
+                        new RaftLogEntry(
+                            index,
+                            index == 3 ? 2 : 1,
+                            new byte[] { (byte)index, }),
+                        cancellationToken);
+                }
+
+                await store.InstallSnapshotAsync(
+                    new RaftSnapshot(2, 1, new byte[] { 7, 8, }),
+                    cancellationToken);
+            }
+
+            using FileRaftLogStore reopened = new(filePath);
+            RaftSnapshot? snapshot =
+                await reopened.GetSnapshotAsync(cancellationToken);
+            Assert.NotNull(snapshot);
+            Assert.Equal(2, snapshot.LastIncludedIndex);
+            Assert.Equal(1, snapshot.LastIncludedTerm);
+            Assert.Equal(new byte[] { 7, 8, }, snapshot.Data.ToArray());
+            Assert.Equal(3, await reopened.GetFirstIndexAsync(
+                cancellationToken));
+            Assert.Equal(3, await reopened.GetLastIndexAsync(
+                cancellationToken));
+            Assert.Equal(
+                2,
+                (await reopened.GetEntryAsync(3, cancellationToken))!.Term);
+        }
+        finally
+        {
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
     public async Task FileStore_PersistsEntriesAndTruncations()
     {
         string directory = Path.Combine(

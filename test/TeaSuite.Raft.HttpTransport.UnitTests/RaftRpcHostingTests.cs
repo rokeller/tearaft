@@ -2,10 +2,10 @@ using System.Net;
 using System.Net.Http.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Http;
-using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -63,6 +63,16 @@ public sealed class RaftRpcHostingTests
             await node.ReadCommittedEntriesAsync(1, cancellationToken);
         Assert.Equal(2, committedEntries.Count);
         Assert.True(committedEntries[1].IsNoOp);
+
+        InstallSnapshotResponse snapshotResponse =
+            await transport.SendInstallSnapshotAsync(
+                "node-a",
+                new InstallSnapshotRequest(
+                    "node-a",
+                    1,
+                    new RaftSnapshot(2, 1, new byte[] { 4, 5, })),
+                cancellationToken);
+        Assert.True(snapshotResponse.Success);
 
         using HttpResponseMessage invalidResponse =
             await client.PostAsJsonAsync(

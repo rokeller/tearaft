@@ -40,6 +40,11 @@ public static class RaftRpcEndpointRouteBuilderExtensions
             (RaftAppendEntriesMessage request,
                 CancellationToken cancellationToken) =>
                 HandleAppendEntriesAsync(node, request, cancellationToken));
+        endpoints.MapPost(
+            "/raft/install-snapshot",
+            (RaftInstallSnapshotMessage request,
+                CancellationToken cancellationToken) =>
+                HandleInstallSnapshotAsync(node, request, cancellationToken));
 
         return endpoints;
     }
@@ -58,6 +63,22 @@ public static class RaftRpcEndpointRouteBuilderExtensions
             await node.HandleAppendEntriesAsync(
                 raftRequest,
                 cancellationToken);
+        return Results.Ok(response);
+    }
+
+    private static async Task<IResult> HandleInstallSnapshotAsync(
+        RaftNode node,
+        RaftInstallSnapshotMessage request,
+        CancellationToken cancellationToken)
+    {
+        if (!request.TryCreateRequest(
+                out InstallSnapshotRequest raftRequest))
+        {
+            return Results.BadRequest();
+        }
+
+        InstallSnapshotResponse response = await node.HandleInstallSnapshotAsync(
+                raftRequest, cancellationToken);
         return Results.Ok(response);
     }
 }

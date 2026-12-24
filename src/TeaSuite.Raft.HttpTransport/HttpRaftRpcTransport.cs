@@ -19,6 +19,7 @@ public sealed class HttpRaftRpcTransport(
     Func<string, Uri> peerAddressResolver) : IRaftRpcTransport
 {
     private const string AppendEntriesPath = "/raft/append-entries";
+    private const string InstallSnapshotPath = "/raft/install-snapshot";
     private const string RequestVotePath = "/raft/request-vote";
 
     private readonly HttpClient _httpClient =
@@ -61,6 +62,26 @@ public sealed class HttpRaftRpcTransport(
 
         return await response.Content.ReadFromJsonAsync<
             AppendEntriesResponse>(cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<InstallSnapshotResponse>
+        SendInstallSnapshotAsync(
+        string peerId,
+        InstallSnapshotRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        Uri requestUri = GetRequestUri(peerId, InstallSnapshotPath);
+        RaftInstallSnapshotMessage message =
+            RaftInstallSnapshotMessage.FromRequest(request);
+        using HttpResponseMessage response = await _httpClient.PostAsJsonAsync(
+            requestUri,
+            message,
+            cancellationToken);
+        response.EnsureSuccessStatusCode();
+
+        return await response.Content.ReadFromJsonAsync<
+            InstallSnapshotResponse>(cancellationToken);
     }
 
     private Uri GetRequestUri(string peerId, string path)
