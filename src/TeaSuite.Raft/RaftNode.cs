@@ -21,6 +21,7 @@ public sealed class RaftNode
     private readonly IRaftStateStore _stateStore;
     private readonly IRaftRpcTransport _rpcTransport;
     private readonly RaftNodeOptions _options;
+    private readonly Func<RaftSnapshot, CancellationToken, ValueTask>? _snapshotInstaller;
     private readonly HashSet<string> _votesReceived = [];
     private readonly Dictionary<string, long> _nextIndex = [];
     private readonly Dictionary<string, long> _matchIndex = [];
@@ -30,6 +31,9 @@ public sealed class RaftNode
     private long _commitIndex;
     private RaftRole _role;
     private string? _leaderId;
+    private RaftSnapshot? _snapshot;
+    private bool _snapshotInitialized;
+    private bool _snapshotInstallPending;
     private TimeSpan _electionTimeout;
     private long _electionTimerResetTimestamp;
     private int _isRunning;
@@ -55,6 +59,10 @@ public sealed class RaftNode
     /// <param name="options">
     /// The election and heartbeat timing options, or null for defaults.
     /// </param>
+    /// <param name="snapshotInstaller">
+    /// Applies an installed snapshot to the application state machine. The
+    /// callback must be idempotent and must not call back into this node.
+    /// </param>
     /// <exception cref="ArgumentException">
     /// Thrown when this node is not in the membership or an identifier
     /// is empty, or the heartbeat interval is not shorter than the minimum
@@ -73,7 +81,8 @@ public sealed class RaftNode
         IRaftLogStore logStore,
         IRaftStateStore stateStore,
         IRaftRpcTransport rpcTransport,
-        RaftNodeOptions? options = null)
+        RaftNodeOptions? options = null,
+        Func<RaftSnapshot, CancellationToken, ValueTask>? snapshotInstaller = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
         ArgumentNullException.ThrowIfNull(members);
@@ -99,6 +108,7 @@ public sealed class RaftNode
         _stateStore = stateStore;
         _rpcTransport = rpcTransport;
         _options = options ?? new RaftNodeOptions();
+        _snapshotInstaller = snapshotInstaller;
         _options.Validate();
         foreach (string member in _members)
         {
@@ -146,6 +156,100 @@ public sealed class RaftNode
     public long CommitIndex => _commitIndex;
 
     /// <summary>
+    /// Gets the latest installed state-machine snapshot, if one exists.
+    /// </summary>
+    /// <param name="cancellationToken">
+    /// A token that cancels the operation.
+    /// </param>
+    /// <returns>
+    /// The latest snapshot or null when no snapshot has been installed.
+    /// </returns>
+    public async ValueTask<RaftSnapshot?> GetSnapshotAsync(
+        CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await EnsureSnapshotInitializedAsync(cancellationToken)
+                .ConfigureAwait(false);
+            return _snapshot;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Persists a snapshot and compacts its covered log prefix.
+    /// </summary>
+    /// <remarks>
+    /// The caller must ensure its state machine has applied every entry
+    /// through <paramref name="lastIncludedIndex"/> before calling.
+    /// </remarks>
+    /// <param name="lastIncludedIndex">
+    /// The highest applied and committed index represented by the snapshot.
+    /// </param>
+    /// <param name="data">
+    /// The serialized state-machine data.
+    /// </param>
+    /// <param name="cancellationToken">
+    /// A token that cancels the operation.
+    /// </param>
+    /// <returns>
+    /// The installed snapshot.
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// Thrown when the index is not newer than the existing snapshot.
+    /// </exception>
+    /// <exception cref="InvalidOperationException">
+    /// Thrown when the index has not been committed or is absent from the log.
+    /// </exception>
+    public async ValueTask<RaftSnapshot> CreateSnapshotAsync(
+        long lastIncludedIndex,
+        ReadOnlyMemory<byte> data,
+        CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await EnsureSnapshotInitializedAsync(cancellationToken)
+                .ConfigureAwait(false);
+            if (lastIncludedIndex < 1
+                || lastIncludedIndex <= (_snapshot?.LastIncludedIndex ?? 0))
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(lastIncludedIndex),
+                    "The snapshot index must advance the current snapshot.");
+            }
+
+            if (lastIncludedIndex > _commitIndex)
+            {
+                throw new InvalidOperationException(
+                    "A snapshot cannot include uncommitted entries.");
+            }
+
+            IRaftLogEntry? entry = await _logStore.GetEntryAsync(
+                lastIncludedIndex, cancellationToken).ConfigureAwait(false);
+            if (entry is null)
+            {
+                throw new InvalidOperationException(
+                    "The snapshot index is not present in the retained log.");
+            }
+
+            RaftSnapshot snapshot = new(lastIncludedIndex, entry.Term, data);
+            await _logStore.InstallSnapshotAsync(snapshot, cancellationToken)
+                .ConfigureAwait(false);
+            _snapshot = snapshot;
+            return snapshot;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
     /// Runs this node's election and heartbeat timers until cancellation.
     /// </summary>
     /// <remarks>
@@ -173,6 +277,8 @@ public sealed class RaftNode
             await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
+                await EnsureSnapshotInitializedAsync(cancellationToken)
+                    .ConfigureAwait(false);
                 ResetElectionTimer();
             }
             finally
@@ -217,6 +323,8 @@ public sealed class RaftNode
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            await EnsureSnapshotInitializedAsync(cancellationToken)
+                .ConfigureAwait(false);
             if (onlyAfterTimeout
                 && (_role == RaftRole.Leader || !HasElectionTimedOut()))
             {
@@ -240,14 +348,11 @@ public sealed class RaftNode
                     .ConfigureAwait(false);
             }
 
-            long lastLogIndex = await _logStore
-                .GetLastIndexAsync(cancellationToken).ConfigureAwait(false);
-            IRaftLogEntry? lastEntry = lastLogIndex == 0
-                ? null
-                : await _logStore.GetEntryAsync(
-                    lastLogIndex, cancellationToken).ConfigureAwait(false);
+            (long lastLogIndex, long lastLogTerm) =
+                await GetLastLogMetadataAsync(cancellationToken)
+                    .ConfigureAwait(false);
             request = new RequestVoteRequest(
-                _id, _currentTerm, lastLogIndex, lastEntry?.Term ?? 0);
+                _id, _currentTerm, lastLogIndex, lastLogTerm);
         }
         finally
         {
@@ -281,6 +386,8 @@ public sealed class RaftNode
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            await EnsureSnapshotInitializedAsync(cancellationToken)
+                .ConfigureAwait(false);
             return await ProcessVoteRequestAsync(
                 request,
                 cancellationToken).ConfigureAwait(false);
@@ -354,13 +461,108 @@ public sealed class RaftNode
     }
 
     /// <summary>
+    /// Processes an incoming leader snapshot and restores the local state
+    /// machine after the snapshot is durably installed.
+    /// </summary>
+    /// <param name="request">
+    /// The leader's term and snapshot.
+    /// </param>
+    /// <param name="cancellationToken">
+    /// A token that cancels storage or application operations.
+    /// </param>
+    /// <returns>
+    /// The current term and whether the snapshot was accepted.
+    /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// Thrown when a new snapshot requires installation but no application
+    /// installer was configured.
+    /// </exception>
+    public async ValueTask<InstallSnapshotResponse>
+        HandleInstallSnapshotAsync(
+        InstallSnapshotRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (string.IsNullOrWhiteSpace(request.LeaderId)
+                || !_members.Contains(request.LeaderId)
+                || request.Term < 0
+                || request.Snapshot is null
+                || request.Snapshot.LastIncludedTerm > request.Term
+                || request.Term < _currentTerm)
+            {
+                return new InstallSnapshotResponse(_currentTerm, false);
+            }
+
+            await EnsureSnapshotInitializedAsync(cancellationToken)
+                .ConfigureAwait(false);
+            if (request.Term > _currentTerm)
+            {
+                UpdateTerm(request.Term);
+            }
+
+            _role = RaftRole.Follower;
+            _leaderId = request.LeaderId;
+            ResetElectionTimer();
+
+            if (_snapshot is not null
+                && _snapshot.LastIncludedIndex == request.Snapshot.LastIncludedIndex
+                && _snapshot.LastIncludedTerm != request.Snapshot.LastIncludedTerm)
+            {
+                return new InstallSnapshotResponse(_currentTerm, false);
+            }
+
+            if (_snapshot is not null
+                && _snapshot.LastIncludedIndex == request.Snapshot.LastIncludedIndex
+                && _snapshot.LastIncludedTerm == request.Snapshot.LastIncludedTerm)
+            {
+                if (_snapshotInstallPending && _snapshotInstaller is not null)
+                {
+                    await _snapshotInstaller(_snapshot, cancellationToken)
+                        .ConfigureAwait(false);
+                    _snapshotInstallPending = false;
+                }
+
+                return new InstallSnapshotResponse(_currentTerm, true);
+            }
+
+            if (request.Snapshot.LastIncludedIndex <= _commitIndex)
+            {
+                return new InstallSnapshotResponse(_currentTerm, true);
+            }
+
+            if (_snapshotInstaller is null)
+            {
+                throw new InvalidOperationException(
+                    "A snapshot installer is required to receive snapshots.");
+            }
+
+            await _logStore.InstallSnapshotAsync(request.Snapshot, cancellationToken)
+                .ConfigureAwait(false);
+            _snapshot = request.Snapshot;
+            _commitIndex = request.Snapshot.LastIncludedIndex;
+            _snapshotInstallPending = true;
+            await _snapshotInstaller(request.Snapshot, cancellationToken)
+                .ConfigureAwait(false);
+            _snapshotInstallPending = false;
+            return new InstallSnapshotResponse(_currentTerm, true);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
     /// Reads the current last log index and its term.
     /// </summary>
     /// <param name="cancellationToken">
     /// A token that cancels storage operations.
     /// </param>
     /// <returns>
-    /// The last log index and term, using zeroes for an empty log.
+    /// The last log index and term, using zeroes when no log or snapshot
+    /// exists.
     /// </returns>
     private async ValueTask<(long Index, long Term)>
         GetLastLogMetadataAsync(CancellationToken cancellationToken)
@@ -375,7 +577,45 @@ public sealed class RaftNode
         IRaftLogEntry? lastEntry = await _logStore.GetEntryAsync(
             lastLogIndex,
             cancellationToken).ConfigureAwait(false);
-        return (lastLogIndex, lastEntry?.Term ?? 0);
+        long lastTerm = lastEntry?.Term
+            ?? (_snapshot?.LastIncludedIndex == lastLogIndex
+                ? _snapshot.LastIncludedTerm
+                : 0);
+        return (lastLogIndex, lastTerm);
+    }
+
+    private async ValueTask<long?> GetEntryTermAsync(
+        long index,
+        CancellationToken cancellationToken)
+    {
+        IRaftLogEntry? entry = await _logStore.GetEntryAsync(index, cancellationToken)
+            .ConfigureAwait(false);
+        if (entry is not null)
+        {
+            return entry.Term;
+        }
+
+        return _snapshot?.LastIncludedIndex == index
+            ? _snapshot.LastIncludedTerm
+            : null;
+    }
+
+    private async ValueTask EnsureSnapshotInitializedAsync(
+        CancellationToken cancellationToken)
+    {
+        if (_snapshotInitialized)
+        {
+            return;
+        }
+
+        _snapshot = await _logStore.GetSnapshotAsync(cancellationToken)
+            .ConfigureAwait(false);
+        if (_snapshot is not null)
+        {
+            _commitIndex = Math.Max(_commitIndex, _snapshot.LastIncludedIndex);
+        }
+
+        _snapshotInitialized = true;
     }
 
     /// <summary>
@@ -544,6 +784,8 @@ public sealed class RaftNode
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            await EnsureSnapshotInitializedAsync(cancellationToken)
+                .ConfigureAwait(false);
             if (!IsValidAppendEntriesRequest(request))
             {
                 return new AppendEntriesResponse(_currentTerm, false, 0, 1);
@@ -704,6 +946,8 @@ public sealed class RaftNode
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            await EnsureSnapshotInitializedAsync(cancellationToken)
+                .ConfigureAwait(false);
             EnsureLeader();
             long index = await _logStore
                 .GetLastIndexAsync(cancellationToken).ConfigureAwait(false) + 1;
@@ -748,6 +992,10 @@ public sealed class RaftNode
     /// <exception cref="ArgumentOutOfRangeException">
     /// Thrown when <paramref name="fromIndex"/> is less than one.
     /// </exception>
+    /// <exception cref="InvalidOperationException">
+    /// Thrown when <paramref name="fromIndex"/> is covered by the installed
+    /// snapshot.
+    /// </exception>
     public async ValueTask<IReadOnlyList<IRaftLogEntry>>
         ReadCommittedEntriesAsync(
         long fromIndex,
@@ -762,6 +1010,14 @@ public sealed class RaftNode
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            await EnsureSnapshotInitializedAsync(cancellationToken)
+                .ConfigureAwait(false);
+            if (fromIndex <= (_snapshot?.LastIncludedIndex ?? 0))
+            {
+                throw new InvalidOperationException(
+                    "The requested entries are covered by the snapshot.");
+            }
+
             if (fromIndex > _commitIndex)
             {
                 return Array.Empty<IRaftLogEntry>();
@@ -823,6 +1079,30 @@ public sealed class RaftNode
         {
             while (true)
             {
+                InstallSnapshotRequest? snapshotRequest =
+                    await CreateInstallSnapshotRequestAsync(peerId, cancellationToken)
+                        .ConfigureAwait(false);
+                if (snapshotRequest is not null)
+                {
+                    InstallSnapshotResponse snapshotResponse =
+                        await _rpcTransport.SendInstallSnapshotAsync(
+                            peerId,
+                            snapshotRequest.Value,
+                            cancellationToken).ConfigureAwait(false);
+                    bool retrySnapshot =
+                        await HandleInstallSnapshotResponseAsync(
+                            peerId,
+                            snapshotRequest.Value,
+                            snapshotResponse,
+                            cancellationToken).ConfigureAwait(false);
+                    if (retrySnapshot)
+                    {
+                        continue;
+                    }
+
+                    return;
+                }
+
                 AppendEntriesRequest? request =
                     await CreateAppendEntriesRequestAsync(
                         peerId, cancellationToken).ConfigureAwait(false);
@@ -850,6 +1130,68 @@ public sealed class RaftNode
         }
     }
 
+    private async ValueTask<InstallSnapshotRequest?>
+        CreateInstallSnapshotRequestAsync(
+        string peerId,
+        CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            long nextIndex = _nextIndex.GetValueOrDefault(peerId);
+            if (_role != RaftRole.Leader
+                || _snapshot is null
+                || nextIndex > _snapshot.LastIncludedIndex)
+            {
+                return null;
+            }
+
+            return new InstallSnapshotRequest(_id, _currentTerm, _snapshot);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private async ValueTask<bool> HandleInstallSnapshotResponseAsync(
+        string peerId,
+        InstallSnapshotRequest request,
+        InstallSnapshotResponse response,
+        CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            EnsurePeer(peerId);
+            if (response.Term > _currentTerm)
+            {
+                UpdateTerm(response.Term);
+                ResetElectionTimer();
+                return false;
+            }
+
+            if (!response.Success
+                || _role != RaftRole.Leader
+                || request.Term != _currentTerm
+                || response.Term != _currentTerm)
+            {
+                return false;
+            }
+
+            long index = request.Snapshot.LastIncludedIndex;
+            _matchIndex[peerId] = Math.Max(_matchIndex.GetValueOrDefault(peerId), index);
+            _nextIndex[peerId] = _matchIndex[peerId] + 1;
+            await AdvanceCommitIndexAsync(cancellationToken)
+                .ConfigureAwait(false);
+            return true;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     private async ValueTask<AppendEntriesRequest?>
         CreateAppendEntriesRequestAsync(
         string peerId,
@@ -867,11 +1209,20 @@ public sealed class RaftNode
                 .GetLastIndexAsync(cancellationToken).ConfigureAwait(false);
             long nextIndex = _nextIndex.GetValueOrDefault(
                 peerId, lastLogIndex + 1);
+            if (nextIndex <= (_snapshot?.LastIncludedIndex ?? 0))
+            {
+                return null;
+            }
+
             long previousLogIndex = nextIndex - 1;
             IRaftLogEntry? previousEntry = previousLogIndex == 0
                 ? null
                 : await _logStore.GetEntryAsync(
                     previousLogIndex, cancellationToken).ConfigureAwait(false);
+            long previousLogTerm = previousEntry?.Term
+                ?? (_snapshot?.LastIncludedIndex == previousLogIndex
+                    ? _snapshot.LastIncludedTerm
+                    : 0);
             IReadOnlyList<IRaftLogEntry> entries = await _logStore
                 .ReadFromAsync(nextIndex, cancellationToken)
                 .ConfigureAwait(false);
@@ -879,7 +1230,7 @@ public sealed class RaftNode
                 _id,
                 _currentTerm,
                 previousLogIndex,
-                previousEntry?.Term ?? 0,
+                previousLogTerm,
                 entries,
                 _commitIndex);
         }
@@ -928,24 +1279,28 @@ public sealed class RaftNode
     {
         long lastLogIndex = await _logStore
             .GetLastIndexAsync(cancellationToken).ConfigureAwait(false);
+        long snapshotIndex = _snapshot?.LastIncludedIndex ?? 0;
+        if (request.PreviousLogIndex < snapshotIndex)
+        {
+            return new AppendEntriesResponse(_currentTerm, false, 0, snapshotIndex + 1);
+        }
+
         if (request.PreviousLogIndex > lastLogIndex)
         {
-            return new AppendEntriesResponse(
-                _currentTerm, false, 0, lastLogIndex + 1);
+            return new AppendEntriesResponse(_currentTerm, false, 0, lastLogIndex + 1);
         }
 
         if (request.PreviousLogIndex > 0)
         {
-            IRaftLogEntry? previousEntry =
-                await _logStore.GetEntryAsync(
-                    request.PreviousLogIndex,
-                    cancellationToken).ConfigureAwait(false);
-            if (previousEntry?.Term != request.PreviousLogTerm)
+            long? previousTerm = await GetEntryTermAsync(
+                request.PreviousLogIndex,
+                cancellationToken).ConfigureAwait(false);
+            if (previousTerm != request.PreviousLogTerm)
             {
                 long conflictIndex =
                     await FindConflictIndexAsync(
                         request.PreviousLogIndex,
-                        previousEntry?.Term,
+                        previousTerm,
                         cancellationToken).ConfigureAwait(false);
                 return new AppendEntriesResponse(
                     _currentTerm, false, 0, conflictIndex);
@@ -994,13 +1349,13 @@ public sealed class RaftNode
         CancellationToken cancellationToken)
     {
         long conflictIndex = startIndex;
-        while (conflictIndex > 1)
+        long snapshotIndex = _snapshot?.LastIncludedIndex ?? 0;
+        while (conflictIndex > Math.Max(1, snapshotIndex))
         {
-            IRaftLogEntry? precedingEntry =
-                await _logStore.GetEntryAsync(
-                    conflictIndex - 1,
-                    cancellationToken).ConfigureAwait(false);
-            if (precedingEntry?.Term != conflictTerm)
+            long? precedingTerm = await GetEntryTermAsync(
+                conflictIndex - 1,
+                cancellationToken).ConfigureAwait(false);
+            if (precedingTerm != conflictTerm)
             {
                 break;
             }

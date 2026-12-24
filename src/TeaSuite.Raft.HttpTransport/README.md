@@ -6,6 +6,7 @@ Minimal APIs and MVC applications. Both hosting options use the same routes:
 
 * `POST /raft/request-vote`
 * `POST /raft/append-entries`
+* `POST /raft/install-snapshot`
 
 Create the transport with an `HttpClient` and a resolver from Raft peer IDs to
 absolute HTTP or HTTPS base addresses:
@@ -35,3 +36,5 @@ app.MapControllers();
 
 The append-entries endpoint serializes log commands as base64 JSON byte arrays
 and reconstructs `RaftLogEntry` instances on receipt.
+The install-snapshot endpoint transfers snapshot data as a base64 JSON byte
+array and installs it through the node's configured snapshot callback.

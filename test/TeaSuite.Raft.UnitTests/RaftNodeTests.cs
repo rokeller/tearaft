@@ -398,6 +398,112 @@ public sealed class RaftNodeTests
     }
 
     [Fact]
+    public async Task Replication_InstallsSnapshotForFollowerBehindCompactedLog()
+    {
+        CancellationToken cancellationToken =
+            TestContext.Current.CancellationToken;
+        TestRaftRpcTransport transport = new();
+        InMemoryRaftLogStore leaderLog = new();
+        for (long index = 1; index <= 3; index++)
+        {
+            await leaderLog.AppendAsync(
+                new RaftLogEntry(index, 1, new byte[] { (byte)index, }),
+                cancellationToken);
+        }
+
+        RaftNode leader = new(
+            "node-a",
+            ["node-a", "node-b",],
+            leaderLog,
+            new InMemoryRaftStateStore(),
+            transport);
+        InMemoryRaftLogStore followerLog = new();
+        RaftSnapshot? installedSnapshot = null;
+        int installCount = 0;
+        RaftNode follower = new(
+            "node-b",
+            ["node-a", "node-b",],
+            followerLog,
+            new InMemoryRaftStateStore(),
+            transport,
+            snapshotInstaller: (snapshot, _) =>
+            {
+                installedSnapshot = snapshot;
+                installCount++;
+                return ValueTask.CompletedTask;
+            });
+        transport.Register(leader);
+        transport.Register(follower);
+        transport.RequestVoteResponseFactory =
+            (_, request) => new RequestVoteResponse(request.Term, true);
+        transport.AppendEntriesResponseFactory =
+            (_, request) => new AppendEntriesResponse(
+                request.Term,
+                true,
+                request.Entries.Count == 0
+                    ? request.PreviousLogIndex
+                    : request.Entries[^1].Index,
+                0);
+
+        await leader.BeginElectionAsync(cancellationToken);
+        await leader.ReplicateAsync(cancellationToken);
+        Assert.Equal(4, leader.CommitIndex);
+        await leader.CreateSnapshotAsync(
+            2, new byte[] { 9, 8, }, cancellationToken);
+
+        transport.AppendEntriesResponseFactory = null;
+        await leader.ReplicateAsync(cancellationToken);
+
+        Assert.NotNull(installedSnapshot);
+        Assert.Equal(2, installedSnapshot.LastIncludedIndex);
+        Assert.Equal(new byte[] { 9, 8, }, installedSnapshot.Data.ToArray());
+        Assert.Equal(4, follower.CommitIndex);
+        Assert.Equal(4, await followerLog.GetLastIndexAsync(
+            cancellationToken));
+        Assert.Null(await followerLog.GetEntryAsync(2, cancellationToken));
+        Assert.NotNull(await followerLog.GetEntryAsync(3, cancellationToken));
+
+        InstallSnapshotResponse duplicate =
+            await follower.HandleInstallSnapshotAsync(
+                new InstallSnapshotRequest(
+                    "node-a",
+                    1,
+                    new RaftSnapshot(2, 1, new byte[] { 9, 8, })),
+                cancellationToken);
+        Assert.True(duplicate.Success);
+        Assert.Equal(1, installCount);
+    }
+
+    [Fact]
+    public async Task SnapshotCreation_RequiresCommittedRetainedIndex()
+    {
+        CancellationToken cancellationToken =
+            TestContext.Current.CancellationToken;
+        RaftNode node = new(
+            "solo",
+            ["solo",],
+            new InMemoryRaftLogStore(),
+            new InMemoryRaftStateStore(),
+            new InMemoryRaftRpcTransport());
+
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await node.CreateSnapshotAsync(
+                1, new byte[] { 1, }, cancellationToken));
+        await node.BeginElectionAsync(cancellationToken);
+
+        RaftSnapshot snapshot = await node.CreateSnapshotAsync(
+            1, new byte[] { 4, }, cancellationToken);
+
+        Assert.Equal(1, snapshot.LastIncludedIndex);
+        Assert.Equal(1, node.CommitIndex);
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
+            await node.CreateSnapshotAsync(
+                1, new byte[] { 5, }, cancellationToken));
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await node.ReadCommittedEntriesAsync(1, cancellationToken));
+    }
+
+    [Fact]
     public async Task AppendEntries_RejectsMalformedBatchBeforeAppending()
     {
         InMemoryRaftLogStore log = new();

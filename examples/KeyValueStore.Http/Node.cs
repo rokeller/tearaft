@@ -1,3 +1,4 @@
+using System.Text.Json;
 using KeyValueStore.Http.Models;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
@@ -11,13 +12,17 @@ internal sealed class Node
     internal const string StatusPath = "/raft/status";
 
     internal const string EntryPath = "/v1.0/kv/{*key}";
+    private const long SnapshotInterval = 1_000;
 
     private readonly ILogger<Node> _logger;
+    private readonly Lock _stateMachineGate = new();
     private readonly HttpClient _client;
     private readonly RaftSettings _options;
     private readonly HttpRaftRpcTransport _transport;
     private readonly RaftNode _node;
     private readonly Dictionary<string, string> _kv = [with(StringComparer.Ordinal)];
+    private long _lastAppliedIndex;
+    private long _lastSnapshotIndex;
 
     public Node(ILogger<Node> logger, HttpClient client, IOptions<RaftSettings> options)
     {
@@ -32,13 +37,28 @@ internal sealed class Node
             _options.ClusterMembers,
             new FileRaftLogStore($".stores/{_options.Id}/log.bin"),
             new FileRaftStateStore($".stores/{_options.Id}/state.json"),
-            _transport);
+            _transport,
+            snapshotInstaller: InstallSnapshotAsync);
     }
 
-    internal Task RunAsync(CancellationToken cancellationToken)
+    private long GetLastSnapshotIndex()
     {
+        lock (_stateMachineGate)
+        {
+            return _lastSnapshotIndex;
+        }
+    }
+
+    internal async Task RunAsync(CancellationToken cancellationToken)
+    {
+        RaftSnapshot? snapshot = await _node.GetSnapshotAsync(cancellationToken);
+        if (snapshot is not null)
+        {
+            await InstallSnapshotAsync(snapshot, cancellationToken);
+        }
+
         // Run both the Raft node and the KV store until cancelled/stopped.
-        return Task.WhenAll(
+        await Task.WhenAll(
             _node.RunAsync(cancellationToken),
             RefreshKVStoreAsync(cancellationToken)
         );
@@ -124,12 +144,13 @@ internal sealed class Node
     {
         cancellationToken.ThrowIfCancellationRequested();
         context.Response.Headers.Append("x-last-commit-index", _node.CommitIndex.ToString());
-        if (_kv.TryGetValue(key, out string? value))
+        lock (_stateMachineGate)
         {
-            return ValueTask.FromResult(Results.Ok(value));
-        }
-        else
-        {
+            if (_kv.TryGetValue(key, out string? value))
+            {
+                return ValueTask.FromResult(Results.Ok(value));
+            }
+
             return ValueTask.FromResult(Results.NotFound());
         }
     }
@@ -191,7 +212,7 @@ internal sealed class Node
                 },
                 store = new
                 {
-                    keys = _kv.Count,
+                    keys = GetKeyCount(),
                 },
             }
         );
@@ -209,38 +230,62 @@ internal sealed class Node
     /// </returns>
     private async Task RefreshKVStoreAsync(CancellationToken cancellationToken)
     {
-        long nextIndex = 1; // The log index is one based.
-        IReadOnlyList<IRaftLogEntry> entries = await _node
-            .ReadCommittedEntriesAsync(nextIndex, cancellationToken);
+        long lastSnapshotIndex = GetLastSnapshotIndex();
+        IReadOnlyList<IRaftLogEntry> entries =
+            await ReadAvailableCommittedEntriesAsync(cancellationToken);
 
         while (!cancellationToken.IsCancellationRequested)
         {
             if (entries.Count > 0)
             {
-                nextIndex = entries[^1].Index + 1;
-                foreach (IRaftLogEntry entry in entries)
+                long lastAppliedIndex;
+                byte[]? snapshotData = null;
+                lock (_stateMachineGate)
                 {
-                    if (entry.IsNoOp)
+                    foreach (IRaftLogEntry entry in entries)
                     {
-                        continue;
+                        if (entry.Index <= _lastAppliedIndex)
+                        {
+                            continue;
+                        }
+
+                        if (!entry.IsNoOp)
+                        {
+                            ApplyCommand(entry);
+                        }
+
+                        _lastAppliedIndex = entry.Index;
                     }
 
-                    Command? command = Command.FromMemory(entry.Command.Span);
-                    if (command is { } cmd)
+                    lastAppliedIndex = _lastAppliedIndex;
+                    if (lastAppliedIndex - lastSnapshotIndex >= SnapshotInterval)
                     {
-                        switch (cmd.Kind)
+                        snapshotData = JsonSerializer.SerializeToUtf8Bytes(_kv);
+                    }
+                }
+
+                if (snapshotData is not null)
+                {
+                    try
+                    {
+                        RaftSnapshot created =
+                            await _node.CreateSnapshotAsync(
+                                lastAppliedIndex,
+                                snapshotData,
+                                cancellationToken);
+                        lastSnapshotIndex = created.LastIncludedIndex;
+                    }
+                    catch (ArgumentOutOfRangeException)
+                    {
+                        RaftSnapshot? installed =
+                            await _node.GetSnapshotAsync(cancellationToken);
+                        if (installed is null
+                            || installed.LastIncludedIndex < lastAppliedIndex)
                         {
-                            case CommandKind.Set:
-                                _kv[cmd.Key] = cmd.Value!;
-                                break;
-                            case CommandKind.Delete:
-                                _kv.Remove(cmd.Key);
-                                break;
-                            default:
-                                _logger.LogError(
-                                    "Unsupported command kind {CommandKind}", cmd.Kind);
-                                break;
+                            throw;
                         }
+
+                        lastSnapshotIndex = installed.LastIncludedIndex;
                     }
                 }
             }
@@ -248,8 +293,104 @@ internal sealed class Node
             {
                 await Task.Delay(250, cancellationToken);
             }
-            entries = await _node.ReadCommittedEntriesAsync(
-                nextIndex, cancellationToken);
+            entries = await ReadAvailableCommittedEntriesAsync(
+                cancellationToken);
+        }
+    }
+
+    private async ValueTask<IReadOnlyList<IRaftLogEntry>>
+        ReadAvailableCommittedEntriesAsync(
+        CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            long nextIndex;
+            lock (_stateMachineGate)
+            {
+                nextIndex = _lastAppliedIndex + 1;
+            }
+
+            try
+            {
+                return await _node.ReadCommittedEntriesAsync(
+                    nextIndex, cancellationToken);
+            }
+            catch (InvalidOperationException)
+                when (GetLastAppliedIndex() >= nextIndex)
+            {
+                // A snapshot advanced the state machine while the read waited.
+            }
+        }
+    }
+
+    private long GetLastAppliedIndex()
+    {
+        lock (_stateMachineGate)
+        {
+            return _lastAppliedIndex;
+        }
+    }
+
+    private void ApplyCommand(IRaftLogEntry entry)
+    {
+        Command? command = Command.FromMemory(entry.Command.Span);
+        if (command is not { } cmd)
+        {
+            return;
+        }
+
+        switch (cmd.Kind)
+        {
+            case CommandKind.Set:
+                _kv[cmd.Key] = cmd.Value!;
+                break;
+            case CommandKind.Delete:
+                _kv.Remove(cmd.Key);
+                break;
+            default:
+                _logger.LogError(
+                    "Unsupported command kind {CommandKind}", cmd.Kind);
+                break;
+        }
+    }
+
+    private ValueTask InstallSnapshotAsync(
+        RaftSnapshot snapshot,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Dictionary<string, string>? state =
+            JsonSerializer.Deserialize<Dictionary<string, string>>(
+                snapshot.Data.Span);
+        if (state is null)
+        {
+            throw new InvalidDataException("The key-value snapshot did not contain state.");
+        }
+
+        lock (_stateMachineGate)
+        {
+            if (snapshot.LastIncludedIndex > _lastAppliedIndex)
+            {
+                _kv.Clear();
+                foreach ((string key, string value) in state)
+                {
+                    _kv[key] = value;
+                }
+
+                _lastAppliedIndex = snapshot.LastIncludedIndex;
+            }
+
+            _lastSnapshotIndex = Math.Max(_lastSnapshotIndex, snapshot.LastIncludedIndex);
+        }
+
+        return ValueTask.CompletedTask;
+    }
+
+    private int GetKeyCount()
+    {
+        lock (_stateMachineGate)
+        {
+            return _kv.Count;
         }
     }
 

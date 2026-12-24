@@ -57,4 +57,32 @@ public sealed class RaftRpcController(RaftNode node) : ControllerBase
             raftRequest,
             HttpContext.RequestAborted);
     }
+
+    /// <summary>
+    /// Handles an incoming snapshot installation request.
+    /// </summary>
+    /// <param name="request">
+    /// The snapshot installation request.
+    /// </param>
+    /// <returns>
+    /// The snapshot installation response, or a bad-request result if the
+    /// message is malformed.
+    /// </returns>
+    [HttpPost("install-snapshot")]
+    [ProducesResponseType<InstallSnapshotResponse>(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    public async Task<ActionResult<InstallSnapshotResponse>>
+        InstallSnapshotAsync(
+        [FromBody] RaftInstallSnapshotMessage request)
+    {
+        if (!request.TryCreateRequest(
+                out InstallSnapshotRequest raftRequest))
+        {
+            return BadRequest();
+        }
+
+        return await _node.HandleInstallSnapshotAsync(
+            raftRequest,
+            HttpContext.RequestAborted);
+    }
 }
