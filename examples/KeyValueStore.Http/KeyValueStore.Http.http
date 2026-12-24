@@ -9,7 +9,7 @@ PUT {{KeyValueStore.Http_HostAddress}}/v1.0/kv/my-key
 Accept: application/json
 Content-Type: application/json
 
-"this-is-my-other-value-2"
+"this-is-my-value"
 ###
 PUT {{KeyValueStore.Http_HostAddress}}/v1.0/kv/my-other-key
 Accept: application/json
@@ -24,4 +24,7 @@ GET {{KeyValueStore.Http_HostAddress}}/v1.0/kv/my-key
 Accept: application/json
 ###
 GET {{KeyValueStore.Http_HostAddress}}/v1.0/kv/my-other-key
+Accept: application/json
+###
+GET {{KeyValueStore.Http_HostAddress}}/v1.0/kv/
 Accept: application/json

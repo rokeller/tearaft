@@ -1,3 +1,5 @@
+using System.Buffers.Text;
+using System.Text;
 using System.Text.Json;
 using KeyValueStore.Http.Models;
 using Microsoft.AspNetCore.Mvc;
@@ -11,7 +13,9 @@ internal sealed class Node
     internal const string ProposePath = "/raft/propose";
     internal const string StatusPath = "/raft/status";
 
+    internal const string EntriesPath = "/v1.0/kv/";
     internal const string EntryPath = "/v1.0/kv/{*key}";
+    private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
     private const long SnapshotInterval = 1_000;
 
     private readonly ILogger<Node> _logger;
@@ -80,7 +84,15 @@ internal sealed class Node
                 HandleProposeAsync(request, cancellationToken));
         // An endpoint to query the current status of the Raft cluster. Can be
         // queried on all cluster members.
-        endpoints.MapGet(StatusPath, () => HandleStatusRequest());
+        endpoints.MapGet(StatusPath, (CancellationToken cancellationToken) =>
+                                      HandleStatusRequestAsync(cancellationToken));
+
+        // Get the keys of the KV store.
+        endpoints.MapGet(EntriesPath, (HttpContext context,
+                                       [FromQuery] string? continuationToken,
+                                       [FromQuery] int? pageSize,
+                                       CancellationToken cancellationToken) =>
+                                       HandleGetEntriesAsync(context, continuationToken, pageSize, cancellationToken));
 
         // Gets an entry of the KV store.
         endpoints.MapGet(EntryPath, (HttpContext context,
@@ -135,6 +147,51 @@ internal sealed class Node
         ProposeCommandResponse res = await ForwardCommandAsync(
             _node.LeaderId, command, cancellationToken);
         return new(res.Index, res.Term, command);
+    }
+
+    private ValueTask<IResult> HandleGetEntriesAsync(
+        HttpContext context,
+        string? continuationToken,
+        int? pageSize,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        context.Response.Headers.Append("x-last-commit-index", _node.CommitIndex.ToString());
+
+        pageSize ??= 100;
+        if (pageSize.Value > 1000)
+        {
+            pageSize = 1000;
+        }
+
+        IEnumerable<string> keys;
+        string? continueAfterKey = null;
+        if (!string.IsNullOrWhiteSpace(continuationToken))
+        {
+            continueAfterKey = DecodeContinuationToken(continuationToken);
+        }
+
+        List<string> resultKeys;
+        lock (_stateMachineGate)
+        {
+            keys = _kv.Keys.Order(StringComparer.Ordinal);
+            if (continueAfterKey is not null)
+            {
+                keys = keys
+                    .SkipWhile(k => StringComparer.Ordinal.Compare(k, continueAfterKey) <= 0);
+            }
+            keys = keys.Take(pageSize.Value);
+            resultKeys = [.. keys];
+        }
+
+        return ValueTask.FromResult(Results.Ok(
+            new
+            {
+                data = resultKeys,
+                continuationToken = resultKeys.Count == pageSize.Value ?
+                    EncodeContinuationToken(resultKeys[^1]) : null,
+            }
+        ));
     }
 
     private ValueTask<IResult> HandleGetEntryAsync(
@@ -197,8 +254,11 @@ internal sealed class Node
         return Results.Ok(ProposeCommandResponse.FromRaftLogEntry(res));
     }
 
-    private IResult HandleStatusRequest()
+    private async Task<IResult> HandleStatusRequestAsync(
+        CancellationToken cancellationToken
+    )
     {
+        RaftSnapshot? snapshot = await _node.GetSnapshotAsync(cancellationToken);
         return Results.Ok(
             new
             {
@@ -209,6 +269,11 @@ internal sealed class Node
                     Role = _node.Role.ToString(),
                     _node.LeaderId,
                     _node.CommitIndex,
+                    snapshot = new
+                    {
+                        snapshot?.LastIncludedIndex,
+                        snapshot?.LastIncludedTerm,
+                    },
                 },
                 store = new
                 {
@@ -420,5 +485,17 @@ internal sealed class Node
     {
         Uri peerAddress = ResolvePeer(peerId);
         return new Uri(peerAddress, path);
+    }
+
+    private static string EncodeContinuationToken(string marker)
+    {
+        byte[] buf = Utf8NoBom.GetBytes(marker);
+        return Base64Url.EncodeToString(buf);
+    }
+
+    private static string DecodeContinuationToken(string token)
+    {
+        byte[] buf = Base64Url.DecodeFromChars(token);
+        return Utf8NoBom.GetString(buf);
     }
 }
