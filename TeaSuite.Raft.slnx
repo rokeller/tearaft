@@ -1,7 +1,10 @@
 <Solution>
   <Project Path="src/TeaSuite.Raft/TeaSuite.Raft.csproj" />
+  <Project Path="src/TeaSuite.Raft.GrpcTransport/TeaSuite.Raft.GrpcTransport.csproj" />
   <Project Path="src/TeaSuite.Raft.HttpTransport/TeaSuite.Raft.HttpTransport.csproj" />
   <Project Path="test/TeaSuite.Raft.UnitTests/TeaSuite.Raft.UnitTests.csproj" />
+  <Project Path="test/TeaSuite.Raft.GrpcTransport.UnitTests/TeaSuite.Raft.GrpcTransport.UnitTests.csproj" />
   <Project Path="test/TeaSuite.Raft.HttpTransport.UnitTests/TeaSuite.Raft.HttpTransport.UnitTests.csproj" />
+
   <Project Path="examples/KeyValueStore.Http/KeyValueStore.Http.csproj" />
 </Solution>

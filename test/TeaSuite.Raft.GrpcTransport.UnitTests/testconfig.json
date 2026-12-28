@@ -1,0 +1,12 @@
+{
+  "platformOptions": {
+    "Coverlet": {
+      "include": "[TeaSuite.Raft.GrpcTransport]*",
+      "excludeByFile": "**/obj/**/*.cs",
+      "format": "cobertura",
+      "threshold": 80,
+      "thresholdType": "line,branch",
+      "thresholdStat": "Total"
+    }
+  }
+}
