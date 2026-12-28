@@ -17,6 +17,10 @@
         <SystemDependencyVersionWildcard Condition="'$(TargetFramework)' == 'net11.0'">11.0.*</SystemDependencyVersionWildcard>
     </PropertyGroup>
 
+    <PropertyGroup Label="gRPCDependencyVersions">
+        <GrpcVersionWildcard>2.*</GrpcVersionWildcard>
+    </PropertyGroup>
+
     <PropertyGroup Label="TestDependencyVersions">
         <MoqVersionWildcard>4.*</MoqVersionWildcard>
         <XunitVersionWildcard>4.*</XunitVersionWildcard>

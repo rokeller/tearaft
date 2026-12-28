@@ -1,0 +1,40 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\TeaSuite.Raft\TeaSuite.Raft.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Grpc.AspNetCore" Version="$(GrpcVersionWildcard)" />
+    <PackageReference Include="Grpc.Net.Client" Version="$(GrpcVersionWildcard)" />
+    <PackageReference Include="Grpc.Tools" Version="$(GrpcVersionWildcard)">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>
+        runtime; build; native; contentfiles; analyzers; buildtransitive
+      </IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <Protobuf Include="Protos/raft.proto" GrpcServices="Both" />
+  </ItemGroup>
+
+  <ItemGroup Label="NuSpec">
+    <None Include="$(MSBuildThisFileDirectory)README.md"
+          Pack="true"
+          PackagePath="\" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <RootNamespace>TeaSuite.Raft</RootNamespace>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <Title>TeaSuite Raft gRPC transport</Title>
+    <PackageDescription>Implements Raft RPC transport using gRPC.</PackageDescription>
+    <PackageTags>raft;consensus;distributed log;distributed state machine;transport;grpc</PackageTags>
+  </PropertyGroup>
+
+</Project>
